@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Strata Dashboard & Control Panel</title>
+  <link rel="stylesheet" href="/static/vendor/beer.min.css">
+  <link rel="stylesheet" href="/static/vendor/uPlot.min.css">
+  <link rel="stylesheet" href="/static/css/app.css">
+  <script type="importmap">
+  {
+    "imports": {
+      "preact": "/static/vendor/preact.mjs",
+      "preact/hooks": "/static/vendor/preact-hooks.mjs",
+      "htm": "/static/vendor/htm.mjs",
+      "htm/preact": "/static/vendor/htm-preact.mjs",
+      "@preact/signals-core": "/static/vendor/signals-core.mjs",
+      "@preact/signals": "/static/vendor/signals.mjs",
+      "uplot": "/static/vendor/uPlot.esm.min.js"
+    }
+  }
+  </script>
+</head>
+<body class="dark">
+  <div id="app"></div>
+  <script type="module" src="/static/vendor/beer.min.js"></script>
+  <script type="module" src="/static/js/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+# Local configuration and private workspace files
+config.json
+.local/
+
+# Build artifacts and profiles
+/strata
+default.pgo
+
+# Runtime state and logs
+logs/
+*.log
+
+# Patch verification artifacts
+patches/*.patch.regenerated
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride

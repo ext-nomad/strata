@@ -1,0 +1,680 @@
+package torrent
+
+import (
+	"context"
+	"errors"
+	"net"
+	"time"
+
+	"github.com/anacrolix/log"
+	"golang.org/x/time/rate"
+
+	"github.com/anacrolix/torrent/tracker"
+	trHttp "github.com/anacrolix/torrent/tracker/http"
+	typedRoaring "github.com/anacrolix/torrent/typed-roaring"
+)
+
+func churnCooldownDuration(strikes int) time.Duration {
+	const (
+		baseCooldown = 10 * time.Minute
+		maxCooldown  = 30 * time.Minute
+	)
+	if strikes <= 1 {
+		return baseCooldown
+	}
+	dur := baseCooldown * time.Duration(strikes)
+	if dur > maxCooldown {
+		return maxCooldown
+	}
+	return dur
+}
+
+func (t *Torrent) hasChurnSlotPressureLocked() bool {
+	if t.maxEstablishedConns <= 0 || t.peers.Len() == 0 {
+		return false
+	}
+	margin := min(2, t.maxEstablishedConns/4)
+	return len(t.conns) >= t.maxEstablishedConns-margin
+}
+
+// churnIfUseless gives a newly-connected peer a short window to report pieces via its bitfield/have messages.
+// If after that window the peer has none of the urgent streaming pieces, disconnect it immediately
+// instead of holding the connection slot.
+func (t *Torrent) churnIfUseless(pc *PeerConn) {
+	const probeWindow = 3 * time.Second
+	key := churnCooldownKey(pc.RemoteAddr)
+
+	t.cl.lock()
+	if t.closed.IsSet() || pc.closed.IsSet() {
+		t.cl.unlock()
+		return
+	}
+	now := time.Now()
+	giveSecondChance := false
+	prevStrikes := 0
+	if entry, ok := t.churnCooldown[key]; ok {
+		prevStrikes = entry.strikes
+		if now.Before(entry.until) {
+			if entry.probed {
+				if !t.hasChurnSlotPressureLocked() || t.IsSwarmBraking() {
+					pc.churnProbeStarted.Store(false)
+					t.cl.unlock()
+					return
+				}
+				if now.Sub(entry.lastLog) >= time.Second {
+					t.logger.WithDefaultLevel(log.Warning).Printf(
+						"[PEXChurn] hash=%s dropping peer %v - still in %v cooldown (strike %d)",
+						t.canonicalShortInfohash().HexString(), pc.RemoteAddr,
+						entry.until.Sub(now).Round(time.Second), entry.strikes)
+					entry.lastLog = now
+					t.churnCooldown[key] = entry
+				}
+				t.countChurnDrop(pc)
+				pc.drop()
+				t.dropOtherConnsForPeerLocked(pc, key)
+				t.cl.unlock()
+				return
+			}
+			giveSecondChance = true
+		}
+	}
+	t.cl.unlock()
+
+	timer := time.NewTimer(probeWindow)
+	select {
+	case <-t.closed.Done():
+		timer.Stop()
+		return
+	case <-pc.closed.Done():
+		timer.Stop()
+		return
+	case <-timer.C:
+	}
+
+	t.cl.lock()
+	defer t.cl.unlock()
+	if t.closed.IsSet() || pc.closed.IsSet() {
+		return
+	}
+	if !t.hasUrgentPiecesLocked() || t.IsSwarmBraking() || !t.hasChurnSlotPressureLocked() {
+		pc.churnProbeStarted.Store(false)
+		return
+	}
+
+	hasUrgent := false
+	now = time.Now()
+	for idx, deadlineMs := range t.pieceDeadlines {
+		if deadlineMs > 0 && deadlineMs <= now.Add(activeDeadlineHorizon).UnixMilli() &&
+			!t.pieceComplete(pieceIndex(idx)) && pc.peerHasPiece(pieceIndex(idx)) {
+			hasUrgent = true
+			break
+		}
+	}
+	if !hasUrgent {
+		for i, p := range t.pieces {
+			if p.priority >= PiecePriorityReadahead && !t.pieceComplete(pieceIndex(i)) {
+				if pc.peerHasPiece(pieceIndex(i)) {
+					hasUrgent = true
+					break
+				}
+			}
+		}
+	}
+	if hasUrgent {
+		delete(t.churnCooldown, key)
+		return
+	}
+
+	now = time.Now()
+	if entry, ok := t.churnCooldown[key]; ok && now.Before(entry.until) && entry.probed {
+		t.countChurnDrop(pc)
+		pc.drop()
+		return
+	}
+
+	strikes := prevStrikes + 1
+	cooldownDur := churnCooldownDuration(strikes)
+	t.logger.WithDefaultLevel(log.Warning).Printf(
+		"[PEXChurn] hash=%s dropping peer %v - lacks urgent pieces after %v probe (cooldown %v, strike %d)",
+		t.canonicalShortInfohash().HexString(), pc.RemoteAddr, probeWindow, cooldownDur, strikes)
+	if t.churnCooldown == nil {
+		t.churnCooldown = make(map[string]churnCooldownEntry)
+	}
+	t.pruneChurnCooldownLocked(now)
+	t.churnCooldown[key] = churnCooldownEntry{
+		until:   now.Add(cooldownDur),
+		probed:  giveSecondChance || strikes > 1,
+		strikes: strikes,
+		lastLog: now,
+	}
+	t.countChurnDrop(pc)
+	pc.drop()
+	t.dropOtherConnsForPeerLocked(pc, key)
+}
+
+func (t *Torrent) maybeStartChurnProbe(pc *PeerConn) {
+	if !t.cl.config.AggressivePeerManagement || pc.closed.IsSet() || !t.hasChurnSlotPressureLocked() || t.IsSwarmBraking() {
+		return
+	}
+	if pc.churnProbeStarted.CompareAndSwap(false, true) {
+		go t.churnIfUseless(pc)
+	}
+}
+
+type churnCooldownEntry struct {
+	until   time.Time
+	probed  bool
+	strikes int
+	lastLog time.Time
+}
+
+const churnCooldownPruneThreshold = 128
+
+func (t *Torrent) pruneChurnCooldownLocked(now time.Time) {
+	if len(t.churnCooldown) < churnCooldownPruneThreshold {
+		return
+	}
+	for k, entry := range t.churnCooldown {
+		if !now.Before(entry.until) {
+			delete(t.churnCooldown, k)
+		}
+	}
+}
+
+func (t *Torrent) dropOtherConnsForPeerLocked(pc *PeerConn, key string) {
+	var toDrop []*PeerConn
+	for other := range t.conns {
+		if other != pc && churnCooldownKey(other.RemoteAddr) == key {
+			toDrop = append(toDrop, other)
+		}
+	}
+	for _, other := range toDrop {
+		other.drop()
+	}
+}
+
+func churnCooldownKey(addr PeerRemoteAddr) string {
+	if host, _, err := net.SplitHostPort(addr.String()); err == nil && host != "" {
+		return host
+	}
+	return addr.String()
+}
+
+func (t *Torrent) countChurnDrop(pc *PeerConn) {
+	t.peerChurnCount.Add(1)
+	if pc.utp() {
+		t.peerChurnCountUTP.Add(1)
+	}
+}
+
+func (t *Torrent) PeerChurnCounts() (total, utp int64) {
+	return t.peerChurnCount.Load(), t.peerChurnCountUTP.Load()
+}
+
+func (t *Torrent) SetStreamDeadlines(firstPiece, numPieces int, first time.Time, pieceInterval time.Duration) {
+	t.setStreamDeadlines(firstPiece, numPieces, first, pieceInterval, false)
+}
+
+func (t *Torrent) SetStreamDeadlinesIfEarlier(firstPiece, numPieces int, first time.Time, pieceInterval time.Duration) {
+	t.setStreamDeadlines(firstPiece, numPieces, first, pieceInterval, true)
+}
+
+func (t *Torrent) setStreamDeadlines(firstPiece, numPieces int, first time.Time, pieceInterval time.Duration, onlyEarlier bool) {
+	if numPieces <= 0 || pieceInterval <= 0 {
+		return
+	}
+	t.cl.lock()
+	defer t.cl.unlock()
+	if t.pieceDeadlines == nil {
+		t.pieceDeadlines = make(map[int]int64, numPieces)
+	}
+	total := t.numPieces()
+	var changedPieces []pieceIndex
+	for n := 0; n < numPieces; n++ {
+		i := firstPiece + n
+		if i < 0 || i >= total {
+			continue
+		}
+		ms := first.Add(time.Duration(n) * pieceInterval).UnixMilli()
+		if onlyEarlier {
+			if cur := t.pieceDeadlines[i]; cur > 0 && cur <= ms {
+				continue
+			}
+		} else if t.pieceDeadlines[i] == ms {
+			continue
+		}
+		t.pieceDeadlines[i] = ms
+		t.updatePieceRequestOrderPiece(i)
+		changedPieces = append(changedPieces, pieceIndex(i))
+	}
+	if len(changedPieces) > 0 && !t.disableTriggers {
+		for c := range t.conns {
+			if !c.isLowOnRequests() {
+				continue
+			}
+			for _, pi := range changedPieces {
+				if !t._pendingPieces.Contains(pi) || !c.peerHasPiece(pi) {
+					continue
+				}
+				if c.requestState.Interested && c.peerChoking && !c.peerAllowedFast.Contains(pi) {
+					continue
+				}
+				c.onNeedUpdateRequests("Torrent.SetStreamDeadlines")
+				break
+			}
+		}
+		for _, ws := range t.webSeeds {
+			for _, pi := range changedPieces {
+				if t._pendingPieces.Contains(pi) && ws.peer.peerHasPiece(pi) {
+					ws.peer.onNeedUpdateRequests("Torrent.SetStreamDeadlines")
+					break
+				}
+			}
+		}
+	}
+	t.ensureHedgeWatchdog()
+}
+
+func (t *Torrent) ClearStreamDeadlinesRange(firstPiece, numPieces int) {
+	t.cl.lock()
+	defer t.cl.unlock()
+	if len(t.pieceDeadlines) == 0 || numPieces <= 0 {
+		return
+	}
+	end := firstPiece + numPieces
+	stale := make([]int, 0, len(t.pieceDeadlines))
+	for i := range t.pieceDeadlines {
+		if i >= firstPiece && i < end {
+			stale = append(stale, i)
+		}
+	}
+	for _, i := range stale {
+		delete(t.pieceDeadlines, i)
+	}
+	if len(t.pieceDeadlines) == 0 {
+		t.pieceDeadlines = nil
+	}
+	for _, i := range stale {
+		t.updatePieceRequestOrderPiece(i)
+	}
+}
+
+func (t *Torrent) PieceDeadlineCount() int {
+	t.cl.rLock()
+	defer t.cl.rUnlock()
+	return len(t.pieceDeadlines)
+}
+
+func (t *Torrent) SetSwarmBraking(active bool) {
+	prev := t.swarmBrakingActive.Swap(active)
+	if prev && !active {
+		t.swarmBrakingEndedAt.Store(time.Now().UnixNano())
+	}
+}
+
+func (t *Torrent) IsSwarmBraking() bool {
+	return t.swarmBrakingActive.Load()
+}
+
+func (t *Torrent) DownloadRateLimiter() *rate.Limiter {
+	return t.downloadRateLimiter
+}
+
+func (t *Torrent) SetPiecePriorities(priorities map[int]PiecePriority) {
+	t.cl.lock()
+	defer t.cl.unlock()
+	hasUrgent := false
+	anyChanged := false
+	for i, prio := range priorities {
+		if i >= 0 && i < len(t.pieces) {
+			idx := pieceIndex(i)
+			prevPrio := t.pieces[i].priority
+			t.pieces[i].priority = prio
+			if t.updatePiecePriorityNoRequests(idx) || prevPrio != prio {
+				anyChanged = true
+				if !t._pendingPieces.Contains(idx) {
+					t.cancelRequestsForPiece(idx)
+				}
+			}
+			if prio >= PiecePriorityReadahead {
+				hasUrgent = true
+			}
+		}
+	}
+	if anyChanged && !t.disableTriggers {
+		for cn := range t.conns {
+			cn.onNeedUpdateRequests("Torrent.SetPiecePriorities")
+		}
+		for _, ws := range t.webSeeds {
+			ws.peer.onNeedUpdateRequests("Torrent.SetPiecePriorities")
+		}
+	}
+	if hasUrgent {
+		t.ensureHedgeWatchdog()
+	}
+}
+
+func (t *Torrent) AvailableRange(off, max int64, responsive bool) (avail int64) {
+	if !t.haveInfo() {
+		return 0
+	}
+
+	for max > 0 {
+		req, ok := t.offsetRequest(off)
+		if !ok {
+			break
+		}
+
+		pieceIdx := pieceIndex(req.Index)
+		pieceOffset := int64(pieceIdx) * t.info.PieceLength
+		pieceLen := int64(t.pieceLength(pieceIdx))
+
+		if t.pieceComplete(pieceIdx) {
+			canServe := pieceLen - (off - pieceOffset)
+			if canServe > max {
+				canServe = max
+			}
+			avail += canServe
+			off += canServe
+			max -= canServe
+			continue
+		}
+
+		if !responsive {
+			break
+		}
+
+		startChunk := chunkIndexFromChunkSpec(req.ChunkSpec, t.chunkSize)
+		absStartBit := t.pieceRequestIndexBegin(pieceIdx) + RequestIndex(startChunk)
+		pieceEndBit := t.pieceRequestIndexBegin(pieceIdx + 1)
+
+		var it typedRoaring.Iterator[RequestIndex]
+		it.Initialize(&t.dirtyChunks)
+		it.AdvanceIfNeeded(absStartBit)
+
+		currBit := absStartBit
+		for it.HasNext() {
+			nextPresent := it.Next()
+			if nextPresent != currBit || currBit >= pieceEndBit {
+				break
+			}
+			currBit++
+		}
+
+		readyChunks := currBit - absStartBit
+		if readyChunks <= 0 {
+			break
+		}
+
+		canServe := (int64(readyChunks) * int64(t.chunkSize)) - (off - t.requestOffset(req))
+		if canServe > (pieceLen - (off - pieceOffset)) {
+			canServe = pieceLen - (off - pieceOffset)
+		}
+		if canServe > max {
+			canServe = max
+		}
+
+		avail += canServe
+		off += canServe
+		max -= canServe
+
+		if currBit < pieceEndBit {
+			break
+		}
+	}
+	return
+}
+
+func (t *Torrent) discardPiecePartial(piece pieceIndex) {
+	if !t.haveInfo() || piece < 0 || int(piece) >= t.numPieces() {
+		return
+	}
+	p := t.piece(piece)
+	t.piecesQueuedForHash.Remove(piece)
+	t.cancelRequestsForPiece(piece)
+	for p.state().atomicPendingWrites.Load() != 0 || p.state().check != pieceCheckIdle {
+		if p.state().atomicPendingWrites.Load() != 0 {
+			t.cl.unlock()
+			p.waitNoPendingWrites()
+			t.cl.lock()
+		} else {
+			t.cl.event.Wait()
+		}
+		if t.closed.IsSet() {
+			return
+		}
+		t.piecesQueuedForHash.Remove(piece)
+		t.cancelRequestsForPiece(piece)
+	}
+	t.clearPieceTouchers(piece)
+	p.state().failedHashCount = 0
+	t.clearParoleLocked(piece)
+	for ri := t.pieceRequestIndexBegin(piece); ri < t.pieceRequestIndexBegin(piece+1); ri++ {
+		t.smartBanCache.ForgetBlock(ri)
+	}
+	t.pendAllChunkSpecs(piece)
+	t.updatePieceCompletion(piece)
+	t.deferPublishPieceStateChange(piece)
+}
+
+const (
+	announceMaxConcurrent     = 8
+	announcePerTrackerTimeout = 5 * time.Second
+	announceCooldownStrikes   = 2
+	announceCooldownDuration  = 30 * time.Minute
+)
+
+func isTrackerReachabilityError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	var de *net.DNSError
+	if errors.As(err, &de) {
+		return true
+	}
+	return false
+}
+
+func (cl *Client) isTrackerCooledDown(url string, now time.Time) bool {
+	if cl == nil {
+		return false
+	}
+	cl.announceCooldownMu.Lock()
+	defer cl.announceCooldownMu.Unlock()
+	until, ok := cl.announceCooldown[url]
+	if !ok {
+		return false
+	}
+	if now.Before(until) {
+		return true
+	}
+	delete(cl.announceCooldown, url)
+	return false
+}
+
+func (cl *Client) recordTrackerAnnounceResult(url string, err error, now time.Time) {
+	if cl == nil {
+		return
+	}
+	cl.announceCooldownMu.Lock()
+	defer cl.announceCooldownMu.Unlock()
+	if err == nil {
+		delete(cl.announceFails, url)
+		delete(cl.announceCooldown, url)
+		return
+	}
+	if !isTrackerReachabilityError(err) {
+		if !errors.Is(err, context.Canceled) {
+			delete(cl.announceFails, url)
+		}
+		return
+	}
+	if cl.announceFails == nil {
+		cl.announceFails = make(map[string]int)
+	}
+	cl.announceFails[url]++
+	if cl.announceFails[url] >= announceCooldownStrikes {
+		if cl.announceCooldown == nil {
+			cl.announceCooldown = make(map[string]time.Time)
+		}
+		cl.announceCooldown[url] = now.Add(announceCooldownDuration)
+		delete(cl.announceFails, url)
+	}
+}
+
+func (t *Torrent) AnnounceTracked(onDone func(peers, errs, total int, failures []string)) {
+	t.cl.lock()
+	if t.closed.IsSet() {
+		t.cl.unlock()
+		if onDone != nil {
+			onDone(0, 0, 0, nil)
+		}
+		return
+	}
+	type trackerToAnnounce struct {
+		key torrentTrackerAnnouncerKey
+		url string
+		tc  tracker.Client
+	}
+	var candidates []trackerToAnnounce
+	if t.cl.regularTrackerAnnounceDispatcher.trackerClients != nil {
+		for key := range t.regularTrackerAnnounceState {
+			if clientHolder, ok := t.cl.regularTrackerAnnounceDispatcher.trackerClients[key.url]; ok && clientHolder.client != nil {
+				candidates = append(candidates, trackerToAnnounce{
+					key: key,
+					url: string(key.url),
+					tc:  clientHolder.client,
+				})
+			}
+		}
+	}
+	t.cl.unlock()
+
+	now := time.Now()
+	trackers := make([]trackerToAnnounce, 0, len(candidates))
+	for _, tr := range candidates {
+		if t.cl.isTrackerCooledDown(tr.url, now) {
+			continue
+		}
+		trackers = append(trackers, tr)
+	}
+	if len(trackers) == 0 {
+		if onDone != nil {
+			onDone(0, 0, 0, nil)
+		}
+		return
+	}
+
+	go func() {
+		type trackedResult struct {
+			url   string
+			peers []tracker.Peer
+			err   error
+			key   torrentTrackerAnnouncerKey
+			req   tracker.AnnounceRequest
+			opts  trHttp.AnnounceOpt
+		}
+		parentCtx := t.closedCtx
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
+		defer cancel()
+
+		sem := make(chan struct{}, announceMaxConcurrent)
+		results := make(chan trackedResult, len(trackers))
+		for _, tr := range trackers {
+			go func(tr trackerToAnnounce) {
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					results <- trackedResult{
+						url: tr.url,
+						err: ctx.Err(),
+						key: tr.key,
+					}
+					return
+				}
+
+				t.cl.lock()
+				if t.closed.IsSet() {
+					t.cl.unlock()
+					results <- trackedResult{
+						url: tr.url,
+						err: errTorrentClosed,
+						key: tr.key,
+					}
+					return
+				}
+				req := t.announceRequest(tracker.None, tr.key.ShortInfohash)
+				opts := t.cl.regularTrackerAnnounceDispatcher.getAnnounceOpts()
+				t.cl.unlock()
+
+				reqCtx, reqCancel := context.WithTimeout(ctx, announcePerTrackerTimeout)
+				resp, err := tr.tc.Announce(reqCtx, req, opts)
+				reqCancel()
+
+				if parentCtx.Err() == nil && !t.closed.IsSet() {
+					t.cl.recordTrackerAnnounceResult(tr.url, err, time.Now())
+				}
+
+				var peers []tracker.Peer
+				if err == nil {
+					peers = resp.Peers
+				}
+				results <- trackedResult{
+					url:   tr.url,
+					peers: peers,
+					err:   err,
+					key:   tr.key,
+					req:   req,
+					opts:  opts,
+				}
+			}(tr)
+		}
+		var totalPeers, errs int
+		var failures []string
+		for range trackers {
+			r := <-results
+			totalPeers += len(r.peers)
+			if r.err != nil {
+				errs++
+				failures = append(failures, r.url+": "+r.err.Error())
+			}
+			t.cl.lock()
+			if !t.closed.IsSet() {
+				now := time.Now()
+				t.cl.regularTrackerAnnounceDispatcher.updateAnnounceState(r.key, func(state *announceState) {
+					state.Err = r.err
+					state.lastAttemptCompleted = now
+					if r.err != nil {
+						state.consecutiveFailures++
+					} else {
+						state.consecutiveFailures = 0
+						state.lastOk = lastAnnounceOk{
+							AnnouncedEvent: r.req.Event,
+							Interval:       minAnnounceInterval,
+							NumPeers:       len(r.peers),
+							Completed:      now,
+						}
+					}
+				})
+				if len(r.peers) > 0 {
+					t.addPeers(peerInfos(nil).AppendFromTracker(r.peers))
+				}
+			}
+			t.cl.unlock()
+		}
+		if onDone != nil {
+			onDone(totalPeers, errs, len(trackers), failures)
+		}
+	}()
+}

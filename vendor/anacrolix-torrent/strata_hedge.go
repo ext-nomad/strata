@@ -1,0 +1,462 @@
+package torrent
+
+import (
+	"slices"
+	"time"
+
+	"github.com/anacrolix/log"
+)
+
+// ensureHedgeWatchdog starts the tail-hedge watchdog goroutine if not already running.
+func (t *Torrent) ensureHedgeWatchdog() {
+	if t.swarmStartedAt.IsZero() {
+		t.swarmStartedAt = time.Now()
+	}
+	if t.cl.config.AggressivePeerManagement {
+		for pc := range t.conns {
+			t.maybeStartChurnProbe(pc)
+		}
+	}
+	if t.hedgeWatchdogRunning.CompareAndSwap(false, true) {
+		go t.hedgeWatchdog()
+	}
+}
+
+func (t *Torrent) HedgeTriggerCount() int64 {
+	return t.hedgeTriggerCount.Load()
+}
+
+func (t *Torrent) HedgeCircuitOpen() bool {
+	return t.hedgeCircuitOpen.Load()
+}
+
+func (t *Torrent) PeerEjectCount() int64 {
+	return t.peerEjectCount.Load()
+}
+
+const (
+	hedgeWatchdogInterval         = 250 * time.Millisecond
+	hedgeUrgentHorizon            = 10 * time.Second
+	activeDeadlineHorizon         = 2 * time.Minute
+	hedgeCircuitBreakerThreshold  = 45
+	hedgeCircuitBreakerWindow     = 60 * time.Second
+	hedgeCircuitBreakerCooldown   = 2 * time.Minute
+	hedgeMinThresholdFloor        = 2000 * time.Millisecond
+	hedgeNoBaselineCeiling        = 4 * time.Second
+	hedgeMaxThresholdCeiling      = 6 * time.Second
+	hedgeColdSwarmGracePeriod     = 15 * time.Second
+	maxWarmupLatencySamples       = 50
+	minWarmupLatencySamplesForP95 = 20
+	peerEwmaSampleInterval        = 5 * time.Second
+	peerEwmaAlpha                 = 0.3
+	peerEjectCheckInterval        = 10 * time.Second
+	peerEjectMinConns             = 8
+	peerEjectMedianRatio          = 0.2
+	peerEjectUselessAfter         = 10 * time.Second
+	peerEjectGracePeriod          = 30 * time.Second
+	peerEjectCooldown             = 60 * time.Second
+	maxHedgesPerTick              = 2
+)
+
+func hedgeThreshold(p95 time.Duration, ok bool) (time.Duration, string) {
+	if ok {
+		scaled := p95 * 2
+		if scaled < hedgeMinThresholdFloor {
+			return hedgeMinThresholdFloor, "floor"
+		}
+		if scaled > hedgeMaxThresholdCeiling {
+			return hedgeMaxThresholdCeiling, "p95-capped"
+		}
+		return scaled, "2x-p95"
+	}
+	return hedgeNoBaselineCeiling, "ceiling"
+}
+
+// isPieceUrgentLocked restricts tail-hedging and latency sampling to pieces on the
+// immediate critical path (PiecePriorityNow, PiecePriorityNext, or explicit playout deadlines),
+// avoiding duplicate storms on deep readahead pieces.
+func (t *Torrent) isPieceUrgentLocked(idx pieceIndex) bool {
+	return t.isPieceUrgentAtLocked(idx, time.Now())
+}
+
+func (t *Torrent) isPieceUrgentAtLocked(idx pieceIndex, now time.Time) bool {
+	if len(t.pieceDeadlines) > 0 {
+		if deadlineMs, hasDeadline := t.pieceDeadlines[int(idx)]; hasDeadline && deadlineMs > 0 {
+			return deadlineMs <= now.Add(hedgeUrgentHorizon).UnixMilli()
+		}
+	}
+	if int(idx) >= 0 && int(idx) < len(t.pieces) {
+		prio := t.pieces[idx].priority
+		if prio >= PiecePriorityNext {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *Torrent) hasUrgentPiecesLocked() bool {
+	if len(t.pieceDeadlines) > 0 {
+		now := time.Now()
+		horizon := now.Add(activeDeadlineHorizon).UnixMilli()
+		for idx, deadlineMs := range t.pieceDeadlines {
+			if deadlineMs > 0 && deadlineMs <= horizon && !t.pieceComplete(pieceIndex(idx)) {
+				return true
+			}
+		}
+	}
+	for i := range t.pieces {
+		if t.pieces[i].priority >= PiecePriorityReadahead && !t.pieceComplete(pieceIndex(i)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *Torrent) hedgeWatchdog() {
+	ticker := time.NewTicker(hedgeWatchdogInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-t.closed.Done():
+			t.hedgeWatchdogRunning.Store(false)
+			return
+		case <-ticker.C:
+		}
+		t.cl.lock()
+		if t.closed.IsSet() || (!t.hasUrgentPiecesLocked() && len(t.parolePieces) == 0) {
+			t.swarmStartedAt = time.Time{}
+			t.hedgeWatchdogRunning.Store(false)
+			t.cl.unlock()
+			return
+		}
+		t.expireStaleParolesLocked(time.Now())
+		if !t.cl.config.AggressivePeerManagement {
+			t.cl.unlock()
+			continue
+		}
+		now := time.Now()
+		t.samplePeerEwma(now)
+		if t.IsSwarmBraking() {
+			t.cl.unlock()
+			continue
+		}
+		t.maybeEjectOutlierPeer(now)
+		if t.hedgeCircuitOpen.Load() {
+			t.cl.unlock()
+			continue
+		}
+		isColdSwarm := !t.swarmStartedAt.IsZero() && now.Sub(t.swarmStartedAt) < hedgeColdSwarmGracePeriod
+		t.checkAndFireHedges(isColdSwarm)
+		t.cl.unlock()
+	}
+}
+
+func (t *Torrent) checkAndFireHedges(isColdSwarm bool) {
+	// Only suppress hedging when the swarm is intentionally braked (< 0% or Backpressure).
+	// During positive/equilibrium SwarmThrottle (+90%..0%), hedging operates normally.
+	if t.IsSwarmBraking() {
+		return
+	}
+	now := time.Now()
+	hedgesFiredInTick := 0
+
+	stdSize := int64(t.chunkSize)
+	stdP95, stdOK := t.chunkP95(stdSize)
+	stdThreshold, stdTrigger := hedgeThreshold(stdP95, stdOK)
+	if isColdSwarm && stdThreshold < hedgeNoBaselineCeiling {
+		stdThreshold = hedgeNoBaselineCeiling
+		stdTrigger = "cold-ceiling"
+	}
+
+	brakingEndedNano := t.swarmBrakingEndedAt.Load()
+
+	for r, rs := range t.requestState {
+		if t.hedgeCircuitOpen.Load() || hedgesFiredInTick >= maxHedgesPerTick {
+			return
+		}
+		if _, alreadyHedged := t.hedgedRequests[r]; alreadyHedged {
+			continue
+		}
+		req := t.requestIndexToRequest(r)
+		pieceIdx := pieceIndex(req.Index)
+		if !t.isPieceUrgentAtLocked(pieceIdx, now) {
+			continue
+		}
+		if t.activeParolePeerLocked(pieceIdx) != nil {
+			continue
+		}
+
+		threshold, trigger := stdThreshold, stdTrigger
+		if int64(req.Length) != stdSize {
+			p95, ok := t.chunkP95(int64(req.Length))
+			threshold, trigger = hedgeThreshold(p95, ok)
+			if isColdSwarm && threshold < hedgeNoBaselineCeiling {
+				threshold = hedgeNoBaselineCeiling
+				trigger = "cold-ceiling"
+			}
+		}
+
+		// Do not count time spent while the client itself was braking the swarm.
+		since := rs.when
+		if brakingEndedNano > 0 {
+			if endedAt := time.Unix(0, brakingEndedNano); endedAt.After(since) {
+				since = endedAt
+			}
+		}
+		if now.Sub(since) < threshold {
+			continue
+		}
+
+		t.fireHedge(r, req, rs.peer.Value(), trigger)
+		hedgesFiredInTick++
+	}
+}
+
+func (t *Torrent) fireHedge(r RequestIndex, req Request, currentPeer *PeerConn, trigger string) {
+	pieceIdx := pieceIndex(req.Index)
+	var candidate *PeerConn
+	for c := range t.conns {
+		if c == currentPeer || c.closed.IsSet() || c.peerChoking || !c.peerHasPiece(int(pieceIdx)) {
+			continue
+		}
+		if c.requestState.Requests.Contains(r) || c.requestState.Cancelled.Contains(r) || c.hasHedgedRequest(r) {
+			continue
+		}
+		if c.PeerMaxRequests > 0 {
+			inFlight := maxRequests(c.requestState.Requests.GetCardinality()+c.requestState.Cancelled.GetCardinality()) + maxRequests(len(c.hedgedRequests))
+			if inFlight >= c.PeerMaxRequests {
+				continue
+			}
+		}
+		if candidate == nil || c.lastUsefulChunkReceived.After(candidate.lastUsefulChunkReceived) {
+			candidate = c
+		}
+	}
+	if candidate == nil {
+		return
+	}
+
+	nowNano := time.Now().UnixNano()
+	windowStart := t.hedgeWindowStart.Load()
+	if windowStart == 0 || time.Duration(nowNano-windowStart) > hedgeCircuitBreakerWindow {
+		t.hedgeWindowStart.Store(nowNano)
+		t.hedgeWindowCount.Store(0)
+	}
+	count := t.hedgeWindowCount.Add(1)
+	if count > hedgeCircuitBreakerThreshold {
+		if !t.hedgeCircuitOpen.CompareAndSwap(false, true) {
+			return
+		}
+		t.logger.WithDefaultLevel(log.Warning).Printf("[TailHedge] hash=%s Circuit breaker tripped: %d hedges/60s, disabling", t.canonicalShortInfohash().HexString(), count)
+		if t.hedgeCircuitResetTimer != nil {
+			t.hedgeCircuitResetTimer.Stop()
+		}
+		t.hedgeCircuitResetTimer = time.AfterFunc(hedgeCircuitBreakerCooldown, func() {
+			if t.closed.IsSet() {
+				return
+			}
+			t.hedgeCircuitOpen.Store(false)
+			t.hedgeWindowCount.Store(0)
+			t.hedgeWindowStart.Store(0)
+			t.logger.WithDefaultLevel(log.Warning).Printf("[TailHedge] hash=%s Circuit breaker cooldown elapsed, re-enabling hedging", t.canonicalShortInfohash().HexString())
+		})
+		return
+	}
+	if t.hedgedRequests == nil {
+		t.hedgedRequests = make(map[RequestIndex]*PeerConn)
+	}
+	t.hedgedRequests[r] = candidate
+	if candidate.hedgedRequests == nil {
+		candidate.hedgedRequests = make(map[RequestIndex]struct{})
+	}
+	candidate.hedgedRequests[r] = struct{}{}
+	if candidate.validReceiveChunks == nil {
+		candidate.validReceiveChunks = make(map[RequestIndex]int)
+	}
+	candidate.validReceiveChunks[r]++
+	candidate._request(req)
+	t.hedgeTriggerCount.Add(1)
+	t.logger.WithDefaultLevel(log.Warning).Printf("[TailHedge] hash=%s Hedging piece=%d begin=%d to %v (original request exceeded %s)", t.canonicalShortInfohash().HexString(), req.Index, req.Begin, candidate.RemoteAddr, trigger)
+}
+
+type latencyRing struct {
+	buf   [maxWarmupLatencySamples]time.Duration
+	head  int
+	count int
+}
+
+func (r *latencyRing) add(d time.Duration) {
+	r.buf[r.head] = d
+	r.head = (r.head + 1) % maxWarmupLatencySamples
+	if r.count < maxWarmupLatencySamples {
+		r.count++
+	}
+}
+
+func (t *Torrent) recordLatency(size int64, d time.Duration) {
+	// Ignore artificially inflated latencies while the client is braking the swarm.
+	if t.IsSwarmBraking() {
+		return
+	}
+	t.chunkLatencyMu.Lock()
+	defer t.chunkLatencyMu.Unlock()
+	if t.chunkLatencySamples == nil {
+		t.chunkLatencySamples = make(map[int64]*latencyRing)
+	}
+	ring := t.chunkLatencySamples[size]
+	if ring == nil {
+		ring = &latencyRing{}
+		t.chunkLatencySamples[size] = ring
+	}
+	ring.add(d)
+}
+
+func (t *Torrent) chunkP95(size int64) (p95 time.Duration, ok bool) {
+	t.chunkLatencyMu.Lock()
+	ring := t.chunkLatencySamples[size]
+	if ring == nil || ring.count < minWarmupLatencySamplesForP95 {
+		t.chunkLatencyMu.Unlock()
+		return 0, false
+	}
+	var sorted [maxWarmupLatencySamples]time.Duration
+	n := ring.count
+	copy(sorted[:n], ring.buf[:n])
+	t.chunkLatencyMu.Unlock()
+
+	slices.Sort(sorted[:n])
+	idx := int(float64(n) * 0.95)
+	if idx >= n {
+		idx = n - 1
+	}
+	return sorted[idx], true
+}
+
+func (t *Torrent) samplePeerEwma(now time.Time) {
+	if now.Sub(t.lastPeerEwmaSampleAt) < peerEwmaSampleInterval {
+		return
+	}
+	t.lastPeerEwmaSampleAt = now
+	if t.IsSwarmBraking() {
+		// Re-anchor byte counters without decaying ewmaRate while braking is active.
+		for c := range t.conns {
+			c.ewmaPressureSeen = false
+			c.ewmaLastBytes = c._stats.BytesReadUsefulData.Int64()
+			c.ewmaLastSampleAt = now
+		}
+		return
+	}
+	underPressure := t.hasUrgentPiecesLocked()
+	for c := range t.conns {
+		c.ewmaPressureSeen = underPressure
+		useful := c._stats.BytesReadUsefulData.Int64()
+		if c.ewmaLastSampleAt.IsZero() {
+			c.ewmaLastBytes = useful
+			c.ewmaLastSampleAt = now
+			continue
+		}
+		dt := now.Sub(c.ewmaLastSampleAt).Seconds()
+		if dt <= 0 {
+			continue
+		}
+		inst := float64(useful-c.ewmaLastBytes) / dt
+		c.ewmaLastBytes = useful
+		c.ewmaLastSampleAt = now
+		if !c.ewmaSeeded {
+			c.ewmaRate = inst
+			c.ewmaSeeded = true
+		} else {
+			c.ewmaRate = peerEwmaAlpha*inst + (1-peerEwmaAlpha)*c.ewmaRate
+		}
+	}
+}
+
+func (t *Torrent) maybeEjectOutlierPeer(now time.Time) {
+	if now.Sub(t.lastPeerEjectCheckAt) < peerEjectCheckInterval {
+		return
+	}
+	t.lastPeerEjectCheckAt = now
+	if len(t.conns) < peerEjectMinConns || len(t.conns) < t.maxEstablishedConns-2 {
+		return
+	}
+	if t.peers.Len() == 0 {
+		return
+	}
+	rates := make([]float64, 0, len(t.conns))
+	var worst *PeerConn
+	for c := range t.conns {
+		if !c.ewmaSeeded || !c.ewmaPressureSeen || now.Sub(c.completedHandshake) < peerEjectGracePeriod {
+			continue
+		}
+		rates = append(rates, c.ewmaRate)
+		if worst == nil || c.ewmaRate < worst.ewmaRate {
+			worst = c
+		}
+	}
+	if worst == nil || len(rates) < peerEjectMinConns {
+		return
+	}
+	slices.Sort(rates)
+	median := rates[len(rates)/2]
+	if median <= 0 {
+		return
+	}
+	if worst.ewmaRate >= median*peerEjectMedianRatio {
+		return
+	}
+	if now.Sub(worst.lastUsefulChunkReceived) < peerEjectUselessAfter {
+		return
+	}
+	if t.peerIsSolePieceSource(worst) {
+		return
+	}
+	if t.churnCooldown == nil {
+		t.churnCooldown = make(map[string]churnCooldownEntry)
+	}
+	t.pruneChurnCooldownLocked(now)
+	t.churnCooldown[churnCooldownKey(worst.RemoteAddr)] = churnCooldownEntry{
+		until:   now.Add(peerEjectCooldown),
+		probed:  true,
+		strikes: 1,
+		lastLog: now,
+	}
+	t.peerEjectCount.Add(1)
+	uselessFor := "ever (no useful chunk received)"
+	if !worst.lastUsefulChunkReceived.IsZero() {
+		uselessFor = now.Sub(worst.lastUsefulChunkReceived).Round(time.Second).String()
+	}
+	t.logger.WithDefaultLevel(log.Warning).Printf(
+		"[PeerEject] hash=%s dropping outlier peer %v: ewma %.0f B/s vs swarm median %.0f B/s, no useful chunk for %s",
+		t.canonicalShortInfohash().HexString(), worst.RemoteAddr, worst.ewmaRate, median, uselessFor)
+	worst.drop()
+	t.openNewConns()
+}
+
+func (t *Torrent) peerIsSolePieceSource(c *PeerConn) bool {
+	checkPiece := func(i pieceIndex) bool {
+		if t.pieceComplete(i) || !c.peerHasPiece(int(i)) {
+			return false
+		}
+		held := false
+		for other := range t.conns {
+			if other != c && other.peerHasPiece(int(i)) {
+				held = true
+				break
+			}
+		}
+		return !held
+	}
+
+	for idx := range t.pieceDeadlines {
+		if checkPiece(pieceIndex(idx)) {
+			return true
+		}
+	}
+	for i, p := range t.pieces {
+		if p.priority >= PiecePriorityReadahead && !t.pieceComplete(pieceIndex(i)) {
+			if checkPiece(pieceIndex(i)) {
+				return true
+			}
+		}
+	}
+	return false
+}

@@ -1,0 +1,34 @@
+# NOTICE
+
+Strata
+Copyright (C) 2026 ext-nomad
+
+This project includes the third-party components and upstream origins listed below. License texts for vendored Go dependencies are kept next to their code.
+
+## vendor/anacrolix-torrent
+
+- License: Mozilla Public License 2.0 (MPL-2.0)
+- License text: `vendor/anacrolix-torrent/LICENSE`
+- Vendored fork of `github.com/anacrolix/torrent` v1.63.0, patched in-tree via `patches/anacrolix-torrent.patch`.
+
+## vendor/anacrolix-torrent/webtorrent
+
+- License: MIT
+- Copyright (c) 2019 Michiel De Backker
+- License text: `vendor/anacrolix-torrent/webtorrent/LICENSE`
+
+## internal/monitor/dashboard/ui/static/vendor
+
+Bundled frontend assets served by the embedded Web UI:
+
+- Preact (`preact.mjs`, `preact-hooks.mjs`): MIT
+- Preact Signals (`signals-core.mjs`, `signals.mjs`): MIT
+- htm (`htm.mjs`, `htm-preact.mjs`): Apache-2.0
+- BeerCSS (`beer.min.css`, `beer.min.js`): MIT
+- uPlot (`uPlot.esm.min.js`, `uPlot.min.css`): MIT
+- Material Symbols Outlined (`material-symbols-outlined.woff2`): Apache-2.0
+
+## Upstream Origins
+
+- Originally forked from GoStream/Tiramisu (GPL-3.0) in 2026 and reworked to use pure-Go SQLite storage, an in-process BitTorrent engine, explicit proxy routing, and a black-box E2E test suite.
+- Retains historical elements derived from `YouROK/TorrServer` (GPL-3.0).

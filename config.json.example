@@ -1,0 +1,127 @@
+{
+  "log_level": "INFO",
+  "storage": {
+    "physical_source_path": "/mnt/mkv-real",
+    "fuse_mount_path": "/mnt/mkv-virtual"
+  },
+  "network": {
+    "metrics_port": 9080,
+    "proxy_url": ""
+  },
+  "media_server": {
+    "type": "plex",
+    "url": "http://127.0.0.1:32400",
+    "token": "",
+    "libraries": {
+      "movies": 1,
+      "tv": 2
+    }
+  },
+  "torrentio": {
+    "enabled": true,
+    "url": "https://torrentio.strem.fun",
+    "settings": ""
+  },
+  "prowlarr": {
+    "enabled": false,
+    "url": "http://localhost:9696",
+    "api_key": "",
+    "indexer_ids": ""
+  },
+  "seerr": {
+    "enabled": false,
+    "url": "http://localhost:5055",
+    "api_key": ""
+  },
+  "tmdb": {
+    "api_key": ""
+  },
+  "discovery": {
+    "movies": true,
+    "tv": false
+  },
+  "upgrade": {
+    "movies": true,
+    "tv": true
+  },
+  "scheduler": {
+    "enabled": false,
+    "movies_sync": {
+      "enabled": true,
+      "days_of_week": [
+        1,
+        4
+      ],
+      "hour": 3,
+      "minute": 0
+    },
+    "tv_sync": {
+      "enabled": true,
+      "days_of_week": [
+        2,
+        5
+      ],
+      "hour": 4,
+      "minute": 0
+    },
+    "watchlist_sync": {
+      "enabled": true,
+      "interval_hours": 1
+    }
+  },
+  "language": {
+    "preferred_terms": [],
+    "preferred_flags": [],
+    "excluded_flags": []
+  },
+  "blocklist": {
+    "enabled": false,
+    "url": "https://list.iblocklist.com/?list=ydxerpxkpcfqjaybcssw&fileformat=p2p&archiveformat=gz",
+    "filter": "(?i)\\bap2p\\b|anti-?p2p"
+  },
+  "fuse": {
+    "block_size_bytes": 1048576,
+    "attr_timeout_seconds": 1,
+    "entry_timeout_seconds": 1,
+    "negative_timeout_seconds": 0,
+    "max_inflight_mb": 0
+  },
+  "cache": {
+    "metadata_size_mb": 50,
+    "streaming_ram_budget_mb": 512,
+    "rewind_protection_pct": 15,
+    "max_entries": 10000,
+    "cleanup_interval_min": 5,
+    "tail_probe_zone_pct": 5,
+    "tail_probe_zone_min_mb": 64,
+    "tail_probe_zone_max_mb": 2048,
+    "pump_concurrency": 4
+  },
+  "warmup": {
+    "use_disk": false,
+    "path": "",
+    "quota_gb": 15
+  },
+  "resilience": {
+    "master_concurrency_limit": 25,
+    "max_retries": 6,
+    "retry_delay_ms": 500
+  },
+  "swarm": {
+    "connections_limit": 25,
+    "download_rate_limit": 0,
+    "upload_rate_limit": 0,
+    "torrent_disconnect_timeout": 30,
+    "peers_listen_port": 0,
+    "retrackers_mode": 1,
+    "enable_ipv6": true,
+    "disable_dht": false,
+    "disable_pex": false,
+    "disable_tcp": false,
+    "disable_utp": true,
+    "disable_upload": false,
+    "force_encrypt": false,
+    "responsive_mode": true,
+    "adaptive_shield": true
+  }
+}

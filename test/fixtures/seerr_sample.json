@@ -1,0 +1,80 @@
+{
+  "pageInfo": {
+    "pages": 1,
+    "pageSize": 10,
+    "results": 6,
+    "page": 1
+  },
+  "results": [
+    {
+      "id": 1,
+      "status": 2,
+      "type": "tv",
+      "media": {
+        "tmdbId": 247718,
+        "imdbId": "tt1111111",
+        "status": 3
+      },
+      "seasons": [
+        {"seasonNumber": 1, "status": 2},
+        {"seasonNumber": 2, "status": 2}
+      ]
+    },
+    {
+      "id": 2,
+      "status": 2,
+      "type": "tv",
+      "media": {
+        "tmdbId": 125988,
+        "imdbId": "tt2222222",
+        "status": 3
+      },
+      "seasons": [
+        {"seasonNumber": 1, "status": 2},
+        {"seasonNumber": 2, "status": 2},
+        {"seasonNumber": 3, "status": 2},
+        {"seasonNumber": 4, "status": 2}
+      ]
+    },
+    {
+      "id": 3,
+      "status": 2,
+      "type": "movie",
+      "media": {
+        "tmdbId": 10001,
+        "imdbId": "tt3333333",
+        "status": 3
+      }
+    },
+    {
+      "id": 4,
+      "status": 2,
+      "type": "movie",
+      "media": {
+        "tmdbId": 10002,
+        "imdbId": "tt4444444",
+        "status": 3
+      }
+    },
+    {
+      "id": 5,
+      "status": 2,
+      "type": "movie",
+      "media": {
+        "tmdbId": 10003,
+        "imdbId": "tt5555555",
+        "status": 3
+      }
+    },
+    {
+      "id": 6,
+      "status": 2,
+      "type": "movie",
+      "media": {
+        "tmdbId": 10004,
+        "imdbId": "tt6666666",
+        "status": 3
+      }
+    }
+  ]
+}

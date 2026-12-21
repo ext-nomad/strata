@@ -1,0 +1,288 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Vet & Test (race)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test with race detector
+        env:
+          GORACE: halt_on_error=1
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -race -count=1 -timeout=10m -json ./... 2>&1 | python3 -u -c '
+          import json, re, sys
+          from collections import defaultdict
+
+          test_out = defaultdict(list)
+          pkg_out = defaultdict(list)
+          running = defaultdict(set)
+          raw_lines = []
+          crash_re = re.compile(r"(ThreadSanitizer|DATA RACE|panic:|fatal error:)")
+          c_warn_re = re.compile(r"sqlite3\.c:|# github\.com/go-llsqlite/crawshaw/c|^\s*\d*\s*\|")
+
+          failed_any = False
+          for line in sys.stdin:
+              try:
+                  ev = json.loads(line)
+              except json.JSONDecodeError:
+                  if c_warn_re.search(line):
+                      continue
+                  raw_lines.append(line.rstrip("\n"))
+                  continue
+              action = ev.get("Action")
+              pkg = ev.get("Package", "")
+              test = ev.get("Test", "")
+              out = ev.get("Output", "")
+              if action == "run" and test:
+                  running[pkg].add(test)
+              elif action == "output":
+                  if test:
+                      test_out[(pkg, test)].append(out)
+                  else:
+                      pkg_out[pkg].append(out)
+              elif action == "pass":
+                  if test:
+                      running[pkg].discard(test)
+                      test_out.pop((pkg, test), None)
+                  else:
+                      elapsed = ev.get("Elapsed", 0.0)
+                      print(f"PASS {pkg} ({elapsed:.2f}s)")
+                      pkg_out.pop(pkg, None)
+                      running.pop(pkg, None)
+              elif action == "skip":
+                  if test:
+                      running[pkg].discard(test)
+                      test_out.pop((pkg, test), None)
+                  else:
+                      print(f"SKIP {pkg}")
+                      pkg_out.pop(pkg, None)
+              elif action == "fail":
+                  failed_any = True
+                  if test:
+                      running[pkg].discard(test)
+                      print(f"\n=== FAIL: {pkg} / {test} ===")
+                      sys.stdout.write("".join(test_out.pop((pkg, test), [])))
+                  else:
+                      elapsed = ev.get("Elapsed", 0.0)
+                      print(f"\nFAIL {pkg} ({elapsed:.2f}s)")
+                      leftover = sorted(running.pop(pkg, set()))
+                      if leftover:
+                          print("In-flight tests at exit:", ", ".join(leftover))
+                      lines = pkg_out.pop(pkg, [])
+                      matched = [l for l in lines if crash_re.search(l)]
+                      if matched:
+                          print("--- crash/race lines ---")
+                          sys.stdout.write("".join(matched))
+                      print("--- last 60 lines of package output ---")
+                      sys.stdout.write("".join(lines[-60:]))
+
+          if raw_lines and (failed_any or any(crash_re.search(l) for l in raw_lines)):
+              print("\n--- non-JSON output ---")
+              print("\n".join(raw_lines[-60:]))
+          '
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+          cache: true
+
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+
+  build-zero-cgo:
+    name: Zero-CGO Build (${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        goarch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+          cache: true
+
+      - name: Build static Linux binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+        run: go build -trimpath -ldflags="-s -w" -o /dev/null ./cmd/strata
+
+      - name: Build vendored anacrolix/torrent standalone
+        if: matrix.goarch == 'amd64'
+        run: cd vendor/anacrolix-torrent && GOWORK=off go build ./...
+
+  verify-patch:
+    name: Verify Vendored Patch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify vendor/anacrolix-torrent matches upstream + patch
+        run: bash scripts/verify-patch-apply.sh
+
+  docker-check:
+    name: Docker Build Check
+    if: "!startsWith(github.ref, 'refs/tags/v')"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build image (linux/amd64)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  docker-publish:
+    name: Publish Multi-Arch Image (GHCR)
+    needs: [test, lint, build-zero-cgo, verify-patch]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve version
+        id: ver
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: APP_VERSION=${{ steps.ver.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release:
+    name: GitHub Release
+    needs: [test, lint, build-zero-cgo, verify-patch]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+          cache: true
+
+      - name: Build and package release archives
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            stage="dist/strata_${VERSION}_linux_${arch}"
+            mkdir -p "$stage"
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
+              go build -trimpath -ldflags="-s -w -X main.AppVersion=${VERSION}" \
+              -o "$stage/strata" ./cmd/strata
+            cp LICENSE.md NOTICE config.json.example "$stage/"
+            tar -C dist -czf "dist/strata_${VERSION}_linux_${arch}.tar.gz" "strata_${VERSION}_linux_${arch}"
+            rm -rf "$stage"
+          done
+          (cd dist && sha256sum *.tar.gz > checksums.txt)
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          awk -v hdr="## [${VERSION}]" '
+            index($0, hdr) == 1 && (length($0) == length(hdr) || substr($0, length(hdr)+1, 1) == " ") { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > dist/release-notes.md
+
+          args=(
+            "${GITHUB_REF_NAME}"
+            dist/*.tar.gz
+            dist/checksums.txt
+            --title "${GITHUB_REF_NAME}"
+          )
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          if grep -q '[^[:space:]]' dist/release-notes.md; then
+            args+=(--notes-file dist/release-notes.md)
+          else
+            args+=(--generate-notes)
+          fi
+          gh release create "${args[@]}"
