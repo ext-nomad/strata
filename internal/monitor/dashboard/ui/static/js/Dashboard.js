@@ -524,7 +524,7 @@ function StreamCard({ streamKey, fallbackData }) {
         <div class="s12 l7">
           <${SpeedChart} history=${t.speed_history || []} events=${t.shield_events || []} height=${108} />
           <div class="row wrap middle-align small-text" style="gap:10px;margin-top:6px;color:var(--tone-muted)">
-            <span><span class="dot" style="background:#f97316;margin-right:5px"></span>Adaptive Shield</span>
+            <span><span class="dot" style="background:#f97316;margin-right:5px"></span>Corrupt Piece</span>
             <span><span style="display:inline-block;width:14px;height:7px;border-radius:3px;background:rgba(234,179,8,.55);margin-right:5px"></span>Strict Mode</span>
             <span class="max"></span>
             <span class="mono" style="font-size:11px">Shield: ${t.shield_mode === 'strict' ? 'STRICT' : 'FAST'}</span>
