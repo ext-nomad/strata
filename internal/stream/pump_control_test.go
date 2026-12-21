@@ -1,13 +1,16 @@
 package stream
 
 import (
+	"bytes"
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"strata/internal/cache"
+	"strata/internal/policy"
 	"strata/internal/swarm"
 	"strata/pkg/logging"
 )
@@ -559,5 +562,165 @@ func TestPump_PausedDoesNotExceedLeadLimitAndEngagesBackpressure(t *testing.T) {
 	}
 	if got := maxOff.Load(); got > 32<<20 {
 		t.Fatalf("paused pump fetched past leadLimit: maxOff = %dMB, want <= 32MB", got>>20)
+	}
+}
+
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type testPlayerSource struct {
+	path         string
+	isPlayer     bool
+	tailPlayback bool
+	offset       int64
+	lastActivity time.Time
+	size         int64
+	tier         policy.SessionTier
+}
+
+func (s *testPlayerSource) StreamPath() string          { return s.path }
+func (s *testPlayerSource) IsPlayer() bool              { return s.isPlayer }
+func (s *testPlayerSource) IsTailPlayback() bool        { return s.tailPlayback }
+func (s *testPlayerSource) PlayerOffset() int64         { return s.offset }
+func (s *testPlayerSource) LastActivity() time.Time     { return s.lastActivity }
+func (s *testPlayerSource) FileSize() int64             { return s.size }
+func (s *testPlayerSource) SessionTier() policy.SessionTier { return s.tier }
+
+func TestPump_HasSafeBufferLeadNearEOF(t *testing.T) {
+	const (
+		path      = "/movies/eof_lead.mkv"
+		fileSize  = int64(9749 << 20)
+		playerOff = int64(9747 << 20)
+	)
+	ram := cache.NewRAM(16<<20, 64<<20, logging.New("test-ram"))
+	store := cache.NewStore(ram, nil)
+	ram.Put(path, playerOff, fileSize-1, make([]byte, fileSize-playerOff))
+
+	p := NewPump(PumpConfig{
+		Path:  path,
+		Size:  fileSize,
+		Cache: store,
+	})
+	if !p.hasSafeBufferLead(fileSize, playerOff) {
+		t.Fatalf("expected hasSafeBufferLead to return true near EOF when remaining %dMB is cached", (fileSize-playerOff)>>20)
+	}
+	if !p.hasSafeBufferLead(fileSize, fileSize) {
+		t.Fatal("expected hasSafeBufferLead to return true at exact EOF")
+	}
+	if p.hasSafeBufferLead(fileSize-1, playerOff) {
+		t.Fatal("expected hasSafeBufferLead to return false when pump has not covered remaining bytes to EOF")
+	}
+}
+
+func TestPump_AfterEOF_DoesNotReviveWatchdogAndCommitsTailPosition(t *testing.T) {
+	const (
+		path      = "/movies/eof_watchdog.mkv"
+		fileSize  = int64(9749 << 20)
+		playerOff = int64(9745 << 20)
+	)
+	logBuf := &lockedLogBuffer{}
+	ram := cache.NewRAM(16<<20, 64<<20, logging.New("test-ram"))
+	store := cache.NewStore(ram, nil)
+	mgr := NewManager(ManagerConfig{
+		Cache:  store,
+		Logger: logging.New("test-mgr", logBuf),
+	})
+	defer mgr.Close()
+
+	src := &testPlayerSource{
+		path:         path,
+		isPlayer:     true,
+		tailPlayback: true,
+		offset:       playerOff,
+		lastActivity: time.Now(),
+		size:         fileSize,
+		tier:         policy.TierConfirmed,
+	}
+	mgr.RegisterPlayerSource(src)
+	defer mgr.UnregisterPlayerSource(src)
+
+	rd := &mockControlChunkReader{}
+	p := NewPump(PumpConfig{
+		Path:        path,
+		Size:        fileSize,
+		Cache:       store,
+		Manager:     mgr,
+		Reader:      rd,
+		IsConfirmed: func() bool { return true },
+	})
+	p.downloadOff.Store(fileSize)
+	p.mu.Lock()
+	p.teardown.reachedEOF = true
+	p.mu.Unlock()
+
+	p.watchdogMu.Lock()
+	p.watchdog.Reset()
+	p.watchdog.Record(time.Now().Add(-90*time.Second), fileSize, playerOff-20<<20)
+	p.watchdogMu.Unlock()
+
+	shouldRevive, isStarving, _, _ := p.evaluateStarvation(time.Now(), fileSize, playerOff)
+	if shouldRevive || isStarving {
+		t.Fatalf("expected evaluateStarvation at EOF to return (false, false), got (%v, %v)", shouldRevive, isStarving)
+	}
+
+	p.UpdatePlayerOffset(playerOff)
+
+	if got := rd.interruptCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 Interrupt calls after EOF, got %d", got)
+	}
+	if got := rd.resetShieldCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 ResetShield calls after EOF, got %d", got)
+	}
+	if strings.Contains(logBuf.String(), "[StarvationWatchdog] Revival") {
+		t.Fatalf("unexpected watchdog revival log after EOF: %s", logBuf.String())
+	}
+	pos, ok := mgr.publishedPosition(path)
+	if !ok || pos != playerOff {
+		t.Fatalf("expected publishedPosition=%dMB after EOF tail read, got ok=%v pos=%dMB", playerOff>>20, ok, pos>>20)
+	}
+}
+
+func TestPump_BackpressureOffUnconstrainedLog(t *testing.T) {
+	logBuf := &lockedLogBuffer{}
+	mgr := NewManager(ManagerConfig{
+		Logger: logging.New("test-mgr", logBuf),
+	})
+	defer mgr.Close()
+
+	rd := &mockControlChunkReader{}
+	rd.bp.Store(true)
+
+	p := NewPump(PumpConfig{
+		Path:            "/movies/bp_off_log.mkv",
+		Size:            1024 << 20,
+		ReadAheadBudget: 256 << 20,
+		Manager:         mgr,
+		Reader:          rd,
+		IsConfirmed:     func() bool { return true },
+	})
+	p.UpdatePlayerOffset(0)
+	p.downloadOff.Store(16 << 20)
+	p.reconcileSwarm(time.Now(), 16<<20, false)
+
+	got := logBuf.String()
+	if !strings.Contains(got, "[SwarmBackpressure] OFF") || !strings.Contains(got, "(unconstrained)") {
+		t.Fatalf("expected unconstrained SwarmBackpressure OFF log, got: %q", got)
+	}
+	if strings.Contains(got, "+0%, cap 0 KB/s") {
+		t.Fatalf("unexpected zero throttle suffix in log: %q", got)
 	}
 }

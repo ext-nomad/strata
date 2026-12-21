@@ -498,3 +498,91 @@ func TestE2E_Lifecycle_StoppedMovieSkipsGraceWhenOtherActive(t *testing.T) {
 		waitForZeroLeak(t, env, mediaB.Hash)
 	})
 }
+
+func TestE2E_Lifecycle_EOFPlaybackPreservesGraceAndSilencesWatchdog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			fileSize = int64(64 * 1024 * 1024)
+			pieceLen = int64(1 * 1024 * 1024)
+		)
+		media := e2e.NewMedia("eof_grace_watchdog", fileSize, pieceLen)
+		env := e2e.NewEnv(t, e2e.Config{
+			TotalMemoryMB: 256,
+			DisableWarmup: true,
+		})
+		defer env.Close()
+
+		env.Swarm().SpawnPeer(e2e.PeerOptions{
+			Media: []*e2e.Media{media},
+		})
+		env.RegisterMedia(media)
+
+		ctx := context.Background()
+		h1 := mustOpen(t, ctx, env, media)
+		defer h1.Close()
+
+		sendPlay(t, env, h1.Path())
+		mustReadSeq(t, ctx, h1, media, 0, 44*1024*1024, 4*1024*1024, 0)
+
+		waitUntil(t, 10*time.Second, 100*time.Millisecond, func() bool {
+			return env.Snapshot(media.Hash).PumpOffset >= fileSize
+		}, func() string {
+			return fmt.Sprintf("expected pump to reach EOF (%dMB), got %dMB",
+				fileSize>>20, env.Snapshot(media.Hash).PumpOffset>>20)
+		})
+
+		// Close h1 briefly (4s of 2m grace), reopen h2, and advance through the tail zone
+		// up to 63 MB (< 4 MB from EOF) over 2m10s of active playback.
+		if err := h1.Close(); err != nil {
+			t.Fatalf("h1.Close failed: %v", err)
+		}
+		time.Sleep(4 * time.Second)
+
+		h2 := mustOpen(t, ctx, env, media)
+		defer h2.Close()
+		sendResume(t, env, h2.Path())
+
+		mustReadSeq(t, ctx, h2, media, 44*1024*1024, 63*1024*1024, 1*1024*1024, 7*time.Second)
+		mustRead(t, ctx, h2, media, 63*1024*1024, 512*1024)
+
+		// Closing h2 after advancing in the tail zone must re-arm grace instead of dropping immediately.
+		if err := h2.Close(); err != nil {
+			t.Fatalf("h2.Close failed: %v", err)
+		}
+		if snap := env.Snapshot(media.Hash); snap.ActiveTorrents == 0 || snap.L1UsedBytes == 0 {
+			t.Fatalf("expected torrent and L1 cache retained after tail close, got torrents=%d L1Used=%d",
+				snap.ActiveTorrents, snap.L1UsedBytes)
+		}
+		time.Sleep(30 * time.Second)
+		if snap := env.Snapshot(media.Hash); snap.ActiveTorrents == 0 || snap.L1UsedBytes == 0 {
+			t.Fatalf("expected torrent and L1 cache retained 30s into re-armed grace, got torrents=%d L1Used=%d",
+				snap.ActiveTorrents, snap.L1UsedBytes)
+		}
+
+		// Reopen h3 at 63 MB without further forward progress, hold open past full 2m grace,
+		// then close: frozen remaining grace (~1m30s) must prevent instant teardown.
+		h3 := mustOpen(t, ctx, env, media)
+		defer h3.Close()
+		mustRead(t, ctx, h3, media, 63*1024*1024, 512*1024)
+		time.Sleep(2*time.Minute + 15*time.Second)
+		if err := h3.Close(); err != nil {
+			t.Fatalf("h3.Close failed: %v", err)
+		}
+		synctest.Wait()
+		if snap := env.Snapshot(media.Hash); snap.ActiveTorrents == 0 || snap.L1UsedBytes == 0 {
+			t.Fatalf("expected frozen grace to retain torrent and L1 cache after active session >2m, got torrents=%d L1Used=%d",
+				snap.ActiveTorrents, snap.L1UsedBytes)
+		}
+		time.Sleep(30 * time.Second)
+		if snap := env.Snapshot(media.Hash); snap.ActiveTorrents == 0 || snap.L1UsedBytes == 0 {
+			t.Fatalf("expected frozen grace still active 30s after closing h3, got torrents=%d L1Used=%d",
+				snap.ActiveTorrents, snap.L1UsedBytes)
+		}
+
+		if logs := env.Logs(); strings.Contains(logs, "[StarvationWatchdog] Revival") {
+			t.Fatalf("unexpected StarvationWatchdog revival after EOF:\n%s", logs)
+		}
+
+		stopAndWaitZeroLeak(t, env, media.Hash, h3)
+	})
+}

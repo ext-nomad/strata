@@ -6,10 +6,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"strata/internal/cache"
 	"strata/internal/policy"
 	"strata/internal/swarm"
+	"strata/pkg/logging"
 )
 
 func TestManager_Isolation(t *testing.T) {
@@ -440,4 +443,126 @@ func TestManager_SetReadAheadConfigLiveUpdatesPump(t *testing.T) {
 	if got := sess.effectiveBudget(); got != 96<<20 {
 		t.Fatalf("expected session effectiveBudget 96MB, got %d", got)
 	}
+}
+
+func TestManager_CommitPlayerPosition_TailRules(t *testing.T) {
+	const (
+		path     = "/movies/tail_commit.mkv"
+		fileSize = int64(9749 << 20)
+		tailOff  = int64(9745 << 20)
+		midOff   = int64(4000 << 20)
+	)
+	ram := cache.NewRAM(16<<20, 816<<20, logging.New("test-ram"))
+	store := cache.NewStore(ram, nil)
+	store.SetRewindProtectionPct(15)
+	mgr := NewManager(ManagerConfig{Cache: store})
+	defer mgr.Close()
+
+	// Isolated tail probe from mid-file must not advance publishedPosition.
+	mgr.commitPlayerPosition(path, midOff, fileSize, false)
+	probe := &testPlayerSource{
+		path:         path,
+		isPlayer:     true,
+		tailPlayback: false,
+		offset:       tailOff,
+		lastActivity: time.Now(),
+		size:         fileSize,
+		tier:         policy.TierConfirmed,
+	}
+	mgr.RegisterPlayerSource(probe)
+	mgr.UnregisterPlayerSource(probe)
+	if pos, ok := mgr.publishedPosition(path); !ok || pos != midOff {
+		t.Fatalf("isolated tail probe overwrote position: ok=%v pos=%dMB, want %dMB", ok, pos>>20, midOff>>20)
+	}
+
+	// Confirmed tail playback must commit the tail offset on both PlayerOffset and UnregisterPlayerSource.
+	tailSrc := &testPlayerSource{
+		path:         path,
+		isPlayer:     true,
+		tailPlayback: true,
+		offset:       tailOff - 2<<20,
+		lastActivity: time.Now(),
+		size:         fileSize,
+		tier:         policy.TierConfirmed,
+	}
+	mgr.RegisterPlayerSource(tailSrc)
+	if off, ok := mgr.PlayerOffset(path); !ok || off != tailOff-2<<20 {
+		t.Fatalf("PlayerOffset = (%dMB, %v), want (%dMB, true)", off>>20, ok, (tailOff-2<<20)>>20)
+	}
+	if pos, ok := mgr.publishedPosition(path); !ok || pos != tailOff-2<<20 {
+		t.Fatalf("publishedPosition after PlayerOffset = (%dMB, %v), want (%dMB, true)", pos>>20, ok, (tailOff-2<<20)>>20)
+	}
+	tailSrc.offset = tailOff
+	mgr.UnregisterPlayerSource(tailSrc)
+	if pos, ok := mgr.publishedPosition(path); !ok || pos != tailOff {
+		t.Fatalf("publishedPosition after UnregisterPlayerSource = (%dMB, %v), want (%dMB, true)", pos>>20, ok, tailOff>>20)
+	}
+
+	// Progression from near-tail (within rewindWindow + tailZone of EOF) commits even when allowTail=false.
+	const nearTailPath = "/movies/near_tail_commit.mkv"
+	nearPos := fileSize - 32<<20 - 16<<20
+	mgr.commitPlayerPosition(nearTailPath, nearPos, fileSize, false)
+	mgr.commitPlayerPosition(nearTailPath, tailOff, fileSize, false)
+	if pos, ok := mgr.publishedPosition(nearTailPath); !ok || pos != tailOff {
+		t.Fatalf("near-tail progression failed to commit: ok=%v pos=%dMB, want %dMB", ok, pos>>20, tailOff>>20)
+	}
+}
+
+func TestManager_GraceFreezesRemainingWhileRefsHeld(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mgr := NewManager(ManagerConfig{})
+		defer mgr.Close()
+
+		const path = "/movies/frozen_grace.mkv"
+		p, _, err := mgr.AcquireOrAttach(PumpConfig{
+			Path:            path,
+			Hash:            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			FileID:          1,
+			Size:            512 << 20,
+			ReadAheadBudget: 64 << 20,
+			Reader:          &mockControlChunkReader{},
+			IsConfirmed:     func() bool { return true },
+		})
+		if err != nil {
+			t.Fatalf("AcquireOrAttach failed: %v", err)
+		}
+		p.playerOff.Store(100 << 20)
+
+		// Release handle -> enters 2m confirmed grace.
+		mgr.ReleaseWithTier(path, policy.TierConfirmed)
+		time.Sleep(30 * time.Second)
+		if mgr.Get(path) == nil {
+			t.Fatal("pump dropped prematurely after 30s of 2m grace")
+		}
+
+		// Re-open (Refs=1) and watch longer than the full grace duration without advancing.
+		// A second concurrent handle opening while paused must not reset frozen remaining.
+		mgr.HoldPath(path, p.Hash(), p.FileID())
+		time.Sleep(70 * time.Second)
+		mgr.HoldPath(path, p.Hash(), p.FileID())
+		time.Sleep(70 * time.Second)
+		if mgr.Get(path) == nil {
+			t.Fatal("pump dropped while active handles were open")
+		}
+
+		// Release both handles without progress: ~1m30s must still remain.
+		mgr.ReleaseWithTier(path, policy.TierConfirmed)
+		mgr.ReleaseWithTier(path, policy.TierConfirmed)
+		synctest.Wait()
+		if mgr.Get(path) == nil {
+			t.Fatal("grace leaked wall-clock time while handles were open (instant drop on resume)")
+		}
+
+		time.Sleep(60 * time.Second)
+		if mgr.Get(path) == nil {
+			t.Fatal("grace expired early; expected ~30s remaining")
+		}
+
+		// Churning handles without progress must still consume the remaining Refs==0 budget.
+		time.Sleep(35 * time.Second)
+		synctest.Wait()
+		if mgr.Get(path) != nil {
+			t.Fatal("expected grace to expire after unpaused time exceeded 2m total")
+		}
+	})
 }

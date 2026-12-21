@@ -34,28 +34,26 @@ func graceDurationForTier(tier policy.SessionTier) time.Duration {
 }
 
 type graceEntry struct {
-	mu       sync.Mutex
-	timer    *time.Timer
-	deadline time.Time
-	duration time.Duration
-	pos      int64
-	posKnown bool
-	paused   bool
+	mu        sync.Mutex
+	timer     *time.Timer
+	deadline  time.Time
+	remaining time.Duration
+	duration  time.Duration
+	pos       int64
+	posKnown  bool
+	paused    bool
+	gen       uint64
 }
 
-func (e *graceEntry) snapshot() (deadline time.Time, pos int64, posKnown bool, dur time.Duration) {
+func (e *graceEntry) snapshotAt(now time.Time) (deadline time.Time, remaining time.Duration, pos int64, posKnown bool, dur time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.deadline, e.pos, e.posKnown, e.duration
-}
-
-func (e *graceEntry) apply(deadline time.Time, dur time.Duration, pos int64, posKnown bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.deadline = deadline
-	e.duration = dur
-	e.pos = pos
-	e.posKnown = posKnown
+	if e.paused {
+		rem := max(time.Duration(0), e.remaining)
+		return now.Add(rem), rem, e.pos, e.posKnown, e.duration
+	}
+	rem := max(time.Duration(0), e.deadline.Sub(now))
+	return e.deadline, rem, e.pos, e.posKnown, e.duration
 }
 
 func (e *graceEntry) graceDuration() time.Duration {
@@ -64,21 +62,13 @@ func (e *graceEntry) graceDuration() time.Duration {
 	return e.duration
 }
 
-func (e *graceEntry) setTimer(t *time.Timer) {
-	if e == nil {
-		return
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.timer = t
-}
-
 func (e *graceEntry) stopTimer() {
 	if e == nil {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.gen++
 	if e.timer != nil {
 		e.timer.Stop()
 	}
@@ -90,22 +80,52 @@ func (e *graceEntry) pauseAndStop() {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.paused = true
+	if !e.paused {
+		rem := time.Until(e.deadline)
+		if rem < 0 {
+			rem = 0
+		}
+		e.remaining = rem
+		e.paused = true
+	}
+	e.gen++
 	if e.timer != nil {
 		e.timer.Stop()
 	}
 }
 
-func (e *graceEntry) resumeTimer(d time.Duration) {
+func (e *graceEntry) arm(deadline time.Time, remaining, dur time.Duration, pos int64, posKnown bool, onFire func(gen uint64)) {
 	if e == nil {
 		return
 	}
+	if remaining < 0 {
+		remaining = 0
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.deadline = deadline
+	e.remaining = remaining
+	e.duration = dur
+	e.pos = pos
+	e.posKnown = posKnown
 	e.paused = false
+	e.gen++
+	gen := e.gen
 	if e.timer != nil {
-		e.timer.Reset(d)
+		e.timer.Stop()
 	}
+	e.timer = time.AfterFunc(remaining, func() {
+		onFire(gen)
+	})
+}
+
+func (e *graceEntry) isCurrentGen(gen uint64) bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return !e.paused && e.gen == gen
 }
 
 func (e *graceEntry) isPaused() bool {
@@ -141,7 +161,7 @@ func (m *Manager) armGraceWithTier(path string, p *Pump, tier policy.SessionTier
 	base := filepath.Base(path)
 
 	if lastOff := p.playerOff.Load(); lastOff > 0 {
-		m.commitPlayerPosition(path, lastOff, p.cfg.Size)
+		m.commitPlayerPosition(path, lastOff, p.cfg.Size, false)
 	}
 
 	maxForwardStep := int64(0)
@@ -164,9 +184,12 @@ func (m *Manager) armGraceWithTier(path string, p *Pump, tier policy.SessionTier
 	entry := st.grace
 	if entry == nil {
 		deadline, _, _ := policy.DecideGraceBounded(now, time.Time{}, 0, false, curPos, hasCur, graceDur, maxForwardStep)
+		rem := max(time.Duration(0), deadline.Sub(now))
 		e := &graceEntry{}
-		e.apply(deadline, graceDur, curPos, hasCur)
-		t := time.AfterFunc(graceDur, func() {
+		e.arm(deadline, rem, graceDur, curPos, hasCur, func(gen uint64) {
+			if !e.isCurrentGen(gen) {
+				return
+			}
 			m.mu.Lock()
 			if m.closing.Load() {
 				m.mu.Unlock()
@@ -176,9 +199,11 @@ func (m *Manager) armGraceWithTier(path string, p *Pump, tier policy.SessionTier
 			m.mu.Unlock()
 			defer m.teardownWg.Done()
 
+			if !e.isCurrentGen(gen) {
+				return
+			}
 			m.expireGrace(path, p, e, e.graceDuration())
 		})
-		e.setTimer(t)
 		st.grace = e
 		m.mu.Unlock()
 		if m.logger != nil {
@@ -188,36 +213,42 @@ func (m *Manager) armGraceWithTier(path string, p *Pump, tier policy.SessionTier
 		return
 	}
 
-	prevDeadline, prevPos, hasPrev, prevDur := entry.snapshot()
+	prevDeadline, _, prevPos, hasPrev, prevDur := entry.snapshotAt(now)
 	deadline, reArmed, reason := policy.DecideGraceBounded(now, prevDeadline, prevPos, hasPrev, curPos, hasCur, graceDur, maxForwardStep)
+	onFire := func(gen uint64) {
+		if !entry.isCurrentGen(gen) {
+			return
+		}
+		m.mu.Lock()
+		if m.closing.Load() {
+			m.mu.Unlock()
+			return
+		}
+		m.teardownWg.Add(1)
+		m.mu.Unlock()
+		defer m.teardownWg.Done()
+
+		if !entry.isCurrentGen(gen) {
+			return
+		}
+		m.expireGrace(path, p, entry, entry.graceDuration())
+	}
 
 	var logMsg string
 	switch {
 	case reArmed:
-		entry.apply(deadline, graceDur, curPos, hasCur)
-		remaining := time.Until(deadline)
-		if remaining < 0 {
-			remaining = 0
-		}
-		entry.resumeTimer(remaining)
+		remaining := max(time.Duration(0), deadline.Sub(now))
+		entry.arm(deadline, remaining, graceDur, curPos, hasCur, onFire)
 		if m.logger != nil {
 			logMsg = fmt.Sprintf("[Pump] Grace re-armed for %s: player advanced (%dMB -> %dMB), new deadline %v",
 				base, prevPos>>20, curPos>>20, remaining.Round(time.Second))
 		}
 	case reason == policy.GraceReasonArmed:
-		entry.apply(deadline, graceDur, curPos, hasCur)
-		remaining := time.Until(deadline)
-		if remaining < 0 {
-			remaining = 0
-		}
-		entry.resumeTimer(remaining)
+		remaining := max(time.Duration(0), deadline.Sub(now))
+		entry.arm(deadline, remaining, graceDur, curPos, hasCur, onFire)
 	default:
-		entry.apply(prevDeadline, prevDur, curPos, hasCur)
-		remaining := time.Until(deadline)
-		if remaining < 0 {
-			remaining = 0
-		}
-		entry.resumeTimer(remaining)
+		remaining := max(time.Duration(0), deadline.Sub(now))
+		entry.arm(deadline, remaining, prevDur, curPos, hasCur, onFire)
 		if m.logger != nil {
 			logMsg = fmt.Sprintf("[Pump] Grace resumed for %s: %v left of the %v grace (no progress: pos=%dMB)",
 				base, remaining.Round(time.Second), prevDur, curPos>>20)
@@ -332,8 +363,10 @@ func (m *Manager) armLazyProbeGrace(path string) {
 			return
 		}
 		e := &graceEntry{}
-		e.apply(now.Add(graceDur), graceDur, 0, false)
-		e.setTimer(time.AfterFunc(graceDur, func() {
+		e.arm(now.Add(graceDur), graceDur, graceDur, 0, false, func(gen uint64) {
+			if !e.isCurrentGen(gen) {
+				return
+			}
 			m.mu.Lock()
 			if m.closing.Load() {
 				m.mu.Unlock()
@@ -343,8 +376,11 @@ func (m *Manager) armLazyProbeGrace(path string) {
 			m.mu.Unlock()
 			defer m.teardownWg.Done()
 
+			if !e.isCurrentGen(gen) {
+				return
+			}
 			m.expireLazyGrace(path, e, graceDur)
-		}))
+		})
 		st.grace = e
 		m.mu.Unlock()
 		if m.logger != nil {
@@ -352,12 +388,25 @@ func (m *Manager) armLazyProbeGrace(path string) {
 		}
 		return
 	}
-	prevDeadline, _, _, _ := entry.snapshot()
-	remaining := time.Until(prevDeadline)
-	if remaining < 0 {
-		remaining = 0
-	}
-	entry.resumeTimer(remaining)
+	prevDeadline, remaining, _, _, dur := entry.snapshotAt(now)
+	entry.arm(prevDeadline, remaining, dur, 0, false, func(gen uint64) {
+		if !entry.isCurrentGen(gen) {
+			return
+		}
+		m.mu.Lock()
+		if m.closing.Load() {
+			m.mu.Unlock()
+			return
+		}
+		m.teardownWg.Add(1)
+		m.mu.Unlock()
+		defer m.teardownWg.Done()
+
+		if !entry.isCurrentGen(gen) {
+			return
+		}
+		m.expireLazyGrace(path, entry, dur)
+	})
 	m.mu.Unlock()
 }
 

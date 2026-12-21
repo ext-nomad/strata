@@ -5,6 +5,7 @@ import (
 	"context"
 	"expvar"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -191,6 +192,8 @@ type Env struct {
 	twoLevelCache  *cache.Store
 	streamMgr      *stream.Manager
 	fuseFS         *fuse.FS
+	telemetry      *telemetry.Telemetry
+	logBuf         *testLogBuffer
 	webhookHandler http.Handler
 	openHandles    []*Handle
 	cleanupFns     []func()
@@ -233,21 +236,25 @@ func (b *testLogBuffer) String() string {
 
 // NewEnv builds and starts an isolated E2E testing environment.
 func NewEnv(t *testing.T, cfg Config) *Env {
-	if !testing.Verbose() && os.Getenv("STRATA_TEST_LOGS") != "1" {
-		logBuf := &testLogBuffer{}
-		prevOut := logging.SetDefaultOutput(logBuf)
-		prevStd := log.Writer()
+	logBuf := &testLogBuffer{}
+	prevOut := logging.SetDefaultOutput(logBuf)
+	prevStd := log.Writer()
+	verboseLogs := testing.Verbose() || os.Getenv("STRATA_TEST_LOGS") == "1"
+	if !verboseLogs {
 		log.SetOutput(logBuf)
-		t.Cleanup(func() {
-			logging.SetDefaultOutput(prevOut)
-			log.SetOutput(prevStd)
-			if t.Failed() {
-				if s := logBuf.String(); s != "" {
-					t.Logf("=== captured application logs ===\n%s", s)
-				}
-			}
-		})
+	} else {
+		logging.SetDefaultOutput(io.MultiWriter(prevOut, logBuf))
+		log.SetOutput(io.MultiWriter(prevStd, logBuf))
 	}
+	t.Cleanup(func() {
+		logging.SetDefaultOutput(prevOut)
+		log.SetOutput(prevStd)
+		if t.Failed() && !verboseLogs {
+			if s := logBuf.String(); s != "" {
+				t.Logf("=== captured application logs ===\n%s", s)
+			}
+		}
+	})
 	var cleanupFns []func()
 	if cfg.Debug || strings.EqualFold(cfg.LogLevel, "debug") {
 		prevDebug := logging.IsDebug()
@@ -389,8 +396,9 @@ func NewEnv(t *testing.T, cfg Config) *Env {
 	playbackRegistry := streamMgr.Playback()
 
 	// 6. FUSE Subsystem
+	tel := telemetry.New(telemetry.Options{})
 	fuseFS := fuse.New(fuse.Config{
-		Telemetry:           telemetry.New(telemetry.Options{}),
+		Telemetry:           tel,
 		ReadAheadBudget:     fuseBudgetBytes,
 		StreamCache:         twoLevelCache,
 		Playback:            playbackRegistry,
@@ -430,6 +438,8 @@ func NewEnv(t *testing.T, cfg Config) *Env {
 		twoLevelCache:  twoLevelCache,
 		streamMgr:      streamMgr,
 		fuseFS:         fuseFS,
+		telemetry:      tel,
+		logBuf:         logBuf,
 		webhookHandler: webhookHandler,
 		openHandles:    make([]*Handle, 0),
 		cleanupFns:     cleanupFns,
@@ -839,6 +849,22 @@ func (env *Env) Close() {
 
 	time.Sleep(15 * time.Second)
 	synctest.Wait()
+}
+
+// Logs returns the application logs captured for this test environment.
+func (env *Env) Logs() string {
+	if env == nil || env.logBuf == nil {
+		return ""
+	}
+	return env.logBuf.String()
+}
+
+// CloseTTFFSession closes the active TTFF session for path, flushing its summary log line.
+func (env *Env) CloseTTFFSession(path string) {
+	if env == nil || env.telemetry == nil {
+		return
+	}
+	env.telemetry.Tracker().CloseSession(path)
 }
 
 // SetDebug toggles verbose debug logging across all subsystems.

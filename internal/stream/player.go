@@ -34,19 +34,29 @@ func (m *Manager) RegisterPlayerSource(src PlayerSource) {
 }
 
 // commitPlayerPosition records an authoritative player offset into pathState.playerPosition,
-// applying sticky rewind protection and ignoring zero offsets and the tail probe zone.
-func (m *Manager) commitPlayerPosition(path string, off, fileSize int64) int64 {
+// applying sticky rewind protection and ignoring zero offsets. Tail-zone offsets are
+// ignored unless allowTail is true or playback is already positioned near the tail.
+func (m *Manager) commitPlayerPosition(path string, off, fileSize int64, allowTail bool) int64 {
 	if off <= 0 {
 		return off
 	}
-	if fileSize > 0 && m.IsTailProbe(off, fileSize) {
-		return off
-	}
 	rewindWin := m.rewindWindow()
+	var tailZone int64
+	isTail := false
+	if fileSize > 0 {
+		tailZone = m.TailProbeZone(fileSize)
+		isTail = tailZone > 0 && off >= fileSize-tailZone
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	ps := m.getOrCreatePathLocked(path)
 	previous := ps.playerPosition
+	if isTail && !allowTail {
+		nearTailFloor := fileSize - rewindWin - tailZone
+		if previous <= 0 || nearTailFloor <= 0 || previous < nearTailFloor {
+			return off
+		}
+	}
 	if previous > 0 {
 		off = policy.StickyPlayerOffset(off, previous, rewindWin)
 	}
@@ -68,7 +78,11 @@ func (m *Manager) UnregisterPlayerSource(src PlayerSource) {
 	if path != "" && src.IsPlayer() {
 		off := src.PlayerOffset()
 		if off > 0 {
-			m.commitPlayerPosition(path, off, src.FileSize())
+			allowTail := false
+			if tp, ok := src.(tailPlaybackReporter); ok && tp.IsTailPlayback() {
+				allowTail = true
+			}
+			m.commitPlayerPosition(path, off, src.FileSize(), allowTail)
 		}
 	}
 	t := sourceTier(src)
@@ -215,10 +229,7 @@ func (m *Manager) PlayerOffset(path string) (int64, bool) {
 
 	if minOff < 0 {
 		if stalePlayerOff > 0 {
-			if staleTailPlayback && staleFileSize > 0 && m.IsTailProbe(stalePlayerOff, staleFileSize) {
-				return stalePlayerOff, true
-			}
-			minOff = m.commitPlayerPosition(path, stalePlayerOff, staleFileSize)
+			minOff = m.commitPlayerPosition(path, stalePlayerOff, staleFileSize, staleTailPlayback)
 			return minOff, true
 		}
 
@@ -239,10 +250,7 @@ func (m *Manager) PlayerOffset(path string) (int64, bool) {
 		return 0, false
 	}
 
-	if tailPlayback && fileSize > 0 && m.IsTailProbe(minOff, fileSize) {
-		return minOff, true
-	}
-	minOff = m.commitPlayerPosition(path, minOff, fileSize)
+	minOff = m.commitPlayerPosition(path, minOff, fileSize, tailPlayback)
 	return minOff, true
 }
 

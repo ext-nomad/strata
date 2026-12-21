@@ -964,7 +964,7 @@ func (m *Manager) Release(path string, tier policy.SessionTier, allowLazyGrace b
 
 	if p != nil {
 		if lastOff > 0 {
-			m.commitPlayerPosition(path, lastOff, fileSize)
+			m.commitPlayerPosition(path, lastOff, fileSize, false)
 		}
 		if m.logger != nil {
 			m.logger.Printf("[Pump] Release handle for %s (Remaining Refs: %d)", filepath.Base(path), newRefs)
@@ -1146,16 +1146,15 @@ func (m *Manager) onPumpExit(path string, p *Pump, reachedEOF bool) {
 				shouldArmLazy = true
 			} else {
 				old := st.grace
-				deadline, pos, posKnown, dur := old.snapshot()
+				now := time.Now()
+				deadline, remaining, pos, posKnown, dur := old.snapshotAt(now)
 				old.pauseAndStop()
-				remaining := time.Until(deadline)
-				if remaining < 0 {
-					remaining = 0
-				}
 				if !m.closing.Load() {
 					e := &graceEntry{}
-					e.apply(deadline, dur, pos, posKnown)
-					e.setTimer(time.AfterFunc(remaining, func() {
+					e.arm(deadline, remaining, dur, pos, posKnown, func(gen uint64) {
+						if !e.isCurrentGen(gen) {
+							return
+						}
 						m.mu.Lock()
 						if m.closing.Load() {
 							m.mu.Unlock()
@@ -1165,8 +1164,11 @@ func (m *Manager) onPumpExit(path string, p *Pump, reachedEOF bool) {
 						m.mu.Unlock()
 						defer m.teardownWg.Done()
 
+						if !e.isCurrentGen(gen) {
+							return
+						}
 						m.expireLazyGrace(path, e, dur)
-					}))
+					})
 					st.grace = e
 				} else {
 					st.grace = nil

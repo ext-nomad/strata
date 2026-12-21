@@ -338,17 +338,32 @@ func (p *Pump) effectiveTier() policy.SessionTier {
 	return policy.TierProbe
 }
 
+func (p *Pump) atEOF(pumpOff int64) bool {
+	if p == nil {
+		return false
+	}
+	if p.ReachedEOF() {
+		return true
+	}
+	return p.cfg.Size > 0 && pumpOff >= p.cfg.Size
+}
+
 func (p *Pump) hasSafeBufferLead(pumpOff, playerOff int64) bool {
-	lead := pumpOff - playerOff
-	if lead < minSafeLeadBytes || playerOff < 0 {
+	if playerOff < 0 {
 		return false
 	}
 	need := int64(minSafeLeadBytes)
-	if p.cfg.Size > 0 && playerOff+need > p.cfg.Size {
-		need = p.cfg.Size - playerOff
+	if p.cfg.Size > 0 {
+		rem := p.cfg.Size - playerOff
+		if rem <= 0 {
+			return true
+		}
+		if rem < need {
+			need = rem
+		}
 	}
-	if need <= 0 {
-		return true
+	if pumpOff-playerOff < need {
+		return false
 	}
 	if p.cfg.Cache != nil && p.cfg.Cache.RAM() != nil {
 		if p.cfg.Cache.RAM().HasContiguous(p.cfg.Path, playerOff, need) {
@@ -362,6 +377,16 @@ func (p *Pump) hasSafeBufferLead(pumpOff, playerOff int64) bool {
 }
 
 func (p *Pump) evaluateStarvation(now time.Time, pumpOff, playerOff int64) (shouldRevive, isStarving bool, pumpRate, playerRate float64) {
+	if p.atEOF(pumpOff) {
+		p.watchdogMu.Lock()
+		if p.watchdog == nil {
+			p.watchdog = policy.NewStarvationWatchdog(60 * time.Second)
+		}
+		p.watchdog.Record(now, pumpOff, playerOff)
+		pumpRate, playerRate, _, _ = p.watchdog.Rates()
+		p.watchdogMu.Unlock()
+		return false, false, pumpRate, playerRate
+	}
 	leadBytes := pumpOff - playerOff
 	if leadBytes < 0 {
 		leadBytes = 0
@@ -634,8 +659,13 @@ func (p *Pump) reconcileSwarm(now time.Time, chunkSize int64, allowScanThrottle 
 	p.appliedBraking.Store(ctrl.Braking)
 	p.lastAppliedPaused.Store(isPaused)
 	if bpActive && bpChanged && logger != nil {
-		logger.Printf("[SwarmBackpressure] OFF for %s: lead %dMB <= release %dMB (applying SwarmThrottle %+d%%, cap %d KB/s)",
-			base, leadBytes>>20, releaseLimit>>20, decision.DisplayPct, decision.RateLimitKB)
+		if decision.Engaged {
+			logger.Printf("[SwarmBackpressure] OFF for %s: lead %dMB <= release %dMB (applying SwarmThrottle %+d%%, cap %d KB/s)",
+				base, leadBytes>>20, releaseLimit>>20, decision.DisplayPct, decision.RateLimitKB)
+		} else {
+			logger.Printf("[SwarmBackpressure] OFF for %s: lead %dMB <= release %dMB (unconstrained)",
+				base, leadBytes>>20, releaseLimit>>20)
+		}
 	}
 	p.swarmThrottleEngaged.Store(decision.Engaged)
 	p.lastThrottlePct.Store(int32(decision.DisplayPct))
@@ -705,12 +735,26 @@ func (p *Pump) SyncDeadlineState() {
 
 // UpdatePlayerOffset records a player position reported by a reader.
 func (p *Pump) UpdatePlayerOffset(off int64) {
-	p.lastActTime.Store(time.Now().UnixNano())
+	now := time.Now()
+	p.lastActTime.Store(now.UnixNano())
 	p.playerOff.Store(off)
 	if p.cfg.Cache != nil {
 		p.cfg.Cache.SetPlayhead(p.cfg.Path, off)
 	}
 	pumpOff := p.CurrentOffset()
+	if p.atEOF(pumpOff) {
+		if off >= 0 {
+			p.watchdogMu.Lock()
+			if p.watchdog != nil {
+				p.watchdog.Record(now, pumpOff, off)
+			}
+			p.watchdogMu.Unlock()
+			if p.cfg.Manager != nil {
+				p.cfg.Manager.PlayerOffset(p.cfg.Path)
+			}
+		}
+		return
+	}
 	if pumpOff >= 0 && off >= 0 {
 		rd := p.getReader()
 		currentLead := pumpOff - off
@@ -722,11 +766,11 @@ func (p *Pump) UpdatePlayerOffset(off int64) {
 			p.wake()
 		}
 		if bpTrigger || brakingTrigger || resumeTrigger || lowBufferTrigger {
-			p.reconcileSwarm(time.Now(), 0, false)
+			p.reconcileSwarm(now, 0, false)
 		} else {
 			p.watchdogMu.Lock()
 			if p.watchdog != nil {
-				p.watchdog.Record(time.Now(), pumpOff, off)
+				p.watchdog.Record(now, pumpOff, off)
 			}
 			p.watchdogMu.Unlock()
 		}
