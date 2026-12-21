@@ -4,6 +4,8 @@ Strata is a single-process FUSE3 virtual filesystem and embedded BitTorrent stre
 
 Development and the full test suite also run on macOS without root privileges or FUSE.
 
+![Strata dashboard](docs/screenshots/dashboard.png)
+
 ## How it works
 
 ```text
@@ -163,6 +165,8 @@ Served on `network.metrics_port` (`:9080` by default):
 - WebSockets and API: `/api/ws/telemetry`, `/api/ws/logs`, `/api/health`, `/api/torrents`, `/api/speed-history`, `/api/shield-events`, `/api/logs`, `/api/media-thumb`, `/api/kill-stream/`, `/api/config`, `/api/usma/profile`, `/api/restart`, `/api/scheduler/status`, `/api/scheduler/`, `/api/prowlarr/search`, `/api/library/{add,remove,list}`
 - Metrics and profiling: `/metrics`, `/metrics/blocklist`, `/metrics/profiling`, `/metrics/ttff`, `/debug/pprof/`
 - Webhooks: `POST /playback/webhook`, `POST /plex/webhook`, `POST /jellyfin/webhook`
+
+![Strata settings](docs/screenshots/settings.png)
 
 ## Development and testing
 
