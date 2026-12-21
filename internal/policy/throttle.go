@@ -172,6 +172,18 @@ func ThrottleFor(playerRate float64, leadBytes, leadLimit, releaseLimit int64, i
 // ThrottleForStable computes the throttling decision with hysteresis on DisplayPct to prevent
 // sawtooth quantization oscillations caused by discrete chunk consumption and arrival.
 func ThrottleForStable(playerRate float64, leadBytes, leadLimit, releaseLimit int64, isStarving, isPaused, isBPActive, prevEngaged bool, prevPct int, chunkSize int64) ThrottleDecision {
+	if leadBytes < 0 {
+		leadBytes = 0
+	}
+	if isPaused && !isStarving && leadLimit > 0 && chunkSize > 0 && leadBytes+chunkSize > leadLimit {
+		return ThrottleDecision{
+			RateLimitKB: 0,
+			HardStop:    true,
+			Engaged:     true,
+			Braking:     true,
+			DisplayPct:  -100,
+		}
+	}
 	d := ThrottleFor(playerRate, leadBytes, leadLimit, releaseLimit, isStarving, isPaused, isBPActive)
 	if !d.Engaged || d.HardStop || !prevEngaged || prevPct <= -100 || d.DisplayPct == prevPct {
 		return d

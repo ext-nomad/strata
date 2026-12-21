@@ -500,3 +500,28 @@ func TestStarvationWatchdog_RevivalCooldownAndBulkLimit(t *testing.T) {
 		t.Fatal("expected CheckWithBulkLimit=true after cooldown expires")
 	}
 }
+
+func TestThrottleForStable_PausedChunkBoundaryHardStop(t *testing.T) {
+	const (
+		leadLimit    = int64(88 << 20)
+		releaseLimit = leadLimit * 7 / 10
+		chunkSize    = int64(16 << 20)
+		leadBytes    = int64(79 << 20) // < leadLimit, yet leadBytes + chunkSize = 95MB > leadLimit
+		playerRate   = 4.0 * 1024 * 1024
+	)
+
+	dPaused := ThrottleForStable(playerRate, leadBytes, leadLimit, releaseLimit, false, true, false, false, 0, chunkSize)
+	if !dPaused.HardStop || !dPaused.Braking || !dPaused.Engaged || dPaused.RateLimitKB != 0 || dPaused.DisplayPct != -100 {
+		t.Fatalf("paused near leadLimit: expected HardStop decision, got %+v", dPaused)
+	}
+
+	dPlaying := ThrottleForStable(playerRate, leadBytes, leadLimit, releaseLimit, false, false, false, false, 0, chunkSize)
+	if dPlaying.HardStop {
+		t.Fatalf("active playback below leadLimit must not HardStop, got %+v", dPlaying)
+	}
+
+	dStarving := ThrottleForStable(playerRate, leadBytes, leadLimit, releaseLimit, true, true, false, false, 0, chunkSize)
+	if dStarving.HardStop {
+		t.Fatalf("starving paused stream below leadLimit must not HardStop, got %+v", dStarving)
+	}
+}

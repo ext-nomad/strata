@@ -396,3 +396,60 @@ func TestE2E_USMA_ColdStartLargePiece(t *testing.T) {
 		})
 	})
 }
+
+func TestE2E_USMA_PauseAtLeadLimitAndLinearResumeNoBackwardReanchor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			fileSize  = int64(224 * 1024 * 1024)
+			pieceLen  = int64(4 * 1024 * 1024)
+			l1Budget  = int64(160 * 1024 * 1024) // TotalMemoryMB=256 -> FuseBudgetMB=160MB
+			pauseAt   = int64(32 * 1024 * 1024)
+			stepBytes = int64(4 * 1024 * 1024)
+		)
+		media := e2e.NewMedia("pause_lead_no_hole", fileSize, pieceLen)
+		env := e2e.NewEnv(t, e2e.Config{
+			TotalMemoryMB: 256,
+			DisableWarmup: true,
+		})
+		defer env.Close()
+
+		env.Swarm().SpawnPeer(e2e.PeerOptions{
+			Media: []*e2e.Media{media},
+		})
+		env.RegisterMedia(media)
+
+		ctx := context.Background()
+		handle := mustOpen(t, ctx, env, media)
+		defer handle.Close()
+
+		sendPlay(t, env, handle.Path())
+
+		// Advance playhead so both rewind and forward L1 windows are populated.
+		mustReadSeq(t, ctx, handle, media, 0, pauseAt, stepBytes, 0)
+
+		sendPause(t, env, handle.Path())
+		waitUntil(t, 60*time.Second, 100*time.Millisecond, func() bool {
+			return env.Snapshot(media.Hash).BackpressureActive
+		}, func() string {
+			snap := env.Snapshot(media.Hash)
+			return fmt.Sprintf("expected BackpressureActive while paused, got BP=%v L1=%dMB pump=%dMB",
+				snap.BackpressureActive, snap.L1UsedBytes>>20, snap.PumpOffset>>20)
+		})
+
+		snapPaused := env.Snapshot(media.Hash)
+		if snapPaused.L1UsedBytes > l1Budget {
+			t.Fatalf("L1UsedBytes while paused (%dMB) exceeded FuseBudgetMB (%dMB)", snapPaused.L1UsedBytes>>20, l1Budget>>20)
+		}
+		bwdBefore := snapPaused.ReanchorBackward
+
+		sendResume(t, env, handle.Path())
+		mustReadSeq(t, ctx, handle, media, pauseAt, fileSize, stepBytes, 100*time.Millisecond)
+
+		snapAfter := env.Snapshot(media.Hash)
+		if snapAfter.ReanchorBackward != bwdBefore {
+			t.Fatalf("unexpected backward re-anchor during linear resume: before=%d after=%d", bwdBefore, snapAfter.ReanchorBackward)
+		}
+
+		stopAndWaitZeroLeak(t, env, media.Hash, handle)
+	})
+}

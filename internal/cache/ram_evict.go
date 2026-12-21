@@ -6,6 +6,8 @@ import (
 	"slices"
 	"sync/atomic"
 	"time"
+
+	"strata/internal/policy"
 )
 
 const (
@@ -28,12 +30,16 @@ func (r *RAM) protectedWindow(path string, playheadCount int) (start, end int64,
 	}
 	playhead := v.(*atomic.Int64).Load()
 	effectiveBudget := r.budget.Load() / int64(playheadCount)
+	chunkSize := r.effectiveChunkSize(path)
 	margin := r.rewindMargin.Load()
 	if playheadCount > 1 && margin > effectiveBudget/4 {
 		margin = effectiveBudget / 4
 	}
+	if margin > effectiveBudget {
+		margin = effectiveBudget
+	}
 	start = max(int64(0), playhead-margin)
-	lead := max(int64(0), effectiveBudget-margin)
+	lead := policy.LeadWindowFromRewind(effectiveBudget, chunkSize, margin)
 	return start, playhead + lead, true
 }
 
@@ -143,10 +149,12 @@ type evictCandidate struct {
 	key        chunkKey
 	shard      *ramShard
 	distance   int64
+	tier       int // 0: no playhead or behind playhead (buf.End < playhead); 1: ahead of playhead (buf.Start > playhead)
+	preserved  bool
 	edgePinned bool
 }
 
-func (r *RAM) evictFurthestOverBudget(globalLimit int64, evicted map[evictionGroup]int64) {
+func (r *RAM) evictFurthestOverBudget(globalLimit int64, evicted map[evictionGroup]int64, preserved map[chunkKey]struct{}) {
 	var candidates []evictCandidate
 	for _, s := range r.shards {
 		s.mu.Lock()
@@ -161,20 +169,34 @@ func (r *RAM) evictFurthestOverBudget(globalLimit int64, evicted map[evictionGro
 				continue
 			}
 
+			isPreserved := buf.preserveOnce
+			if buf.preserveOnce {
+				buf.preserveOnce = false
+			}
+			if !isPreserved && len(preserved) > 0 {
+				_, isPreserved = preserved[key]
+			}
+
+			var tier int
 			var distance int64
 			switch {
 			case !hasPlayhead:
+				tier = 0
 				distance = math.MaxInt64
-			case buf.Start > playhead:
-				distance = buf.Start - playhead
-			default:
+			case buf.End < playhead:
+				tier = 0
 				distance = playhead - buf.End
+			default:
+				tier = 1
+				distance = buf.Start - playhead
 			}
 
 			candidates = append(candidates, evictCandidate{
 				key:        key,
 				shard:      s,
 				distance:   distance,
+				tier:       tier,
+				preserved:  isPreserved,
 				edgePinned: r.isBufferEdgePinned(key.path, buf),
 			})
 		}
@@ -187,6 +209,15 @@ func (r *RAM) evictFurthestOverBudget(globalLimit int64, evicted map[evictionGro
 				return -1
 			}
 			return 1
+		}
+		if a.preserved != b.preserved {
+			if !a.preserved {
+				return -1
+			}
+			return 1
+		}
+		if a.tier != b.tier {
+			return cmp.Compare(a.tier, b.tier)
 		}
 		if res := cmp.Compare(b.distance, a.distance); res != 0 {
 			return res
@@ -237,6 +268,7 @@ func (r *RAM) runGlobalEviction() {
 	globalLimit := r.budget.Load()
 
 	evicted := map[evictionGroup]int64{}
+	var preserved map[chunkKey]struct{}
 
 	for _, s := range r.shards {
 		s.mu.Lock()
@@ -249,6 +281,10 @@ func (r *RAM) runGlobalEviction() {
 
 			if buf.preserveOnce {
 				buf.preserveOnce = false
+				if preserved == nil {
+					preserved = make(map[chunkKey]struct{})
+				}
+				preserved[key] = struct{}{}
 				newOrder = append(newOrder, key)
 				continue
 			}
@@ -264,9 +300,6 @@ func (r *RAM) runGlobalEviction() {
 			case hasActivePlayheads && !hasPlayhead:
 				keep = false
 				reason = "other-path"
-			case r.used.Load() > globalLimit && !protected:
-				keep = false
-				reason = "budget"
 			default:
 				threshold := staleThreshold
 				if hasPlayhead {
@@ -295,7 +328,7 @@ func (r *RAM) runGlobalEviction() {
 	}
 
 	if r.used.Load() > globalLimit {
-		r.evictFurthestOverBudget(globalLimit, evicted)
+		r.evictFurthestOverBudget(globalLimit, evicted, preserved)
 	}
 
 	r.reportEvictions(evicted)

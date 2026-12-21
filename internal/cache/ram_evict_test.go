@@ -7,8 +7,8 @@ import (
 func TestRAM_ProtectedWindowDividesByActivePlayheadsAndRestores(t *testing.T) {
 	const (
 		base         = 16 * 1024 * 1024
-		budget       = 64 * 1024 * 1024
-		rewindMargin = 16 * 1024 * 1024
+		budget       = 256 * 1024 * 1024
+		rewindMargin = 32 * 1024 * 1024
 	)
 	r := NewRAM(base, budget, nil)
 	r.SetRewindMargin(rewindMargin)
@@ -16,8 +16,12 @@ func TestRAM_ProtectedWindowDividesByActivePlayheadsAndRestores(t *testing.T) {
 	pathA := "streamA"
 	pathB := "streamB"
 
-	// 1 active playhead at 16MB offset so that rewind margin fits cleanly without clamping at 0
-	r.SetPlayhead(pathA, 16*1024*1024)
+	// 1 active playhead at 32MB so rewind margin fits without clamping at 0.
+	// With 2*base alignment slack: lead = 256MB - 32MB - 32MB = 192MB -> [0, 224MB].
+	const wantSingleSpan = int64(224 * 1024 * 1024)
+	const wantSplitSpan = int64(96 * 1024 * 1024)
+
+	r.SetPlayhead(pathA, 32*1024*1024)
 	if count := r.PlayheadCount(); count != 1 {
 		t.Fatalf("expected 1 playhead, got %d", count)
 	}
@@ -26,34 +30,40 @@ func TestRAM_ProtectedWindowDividesByActivePlayheadsAndRestores(t *testing.T) {
 	if !okA {
 		t.Fatalf("expected protectedWindow to be ok for %s", pathA)
 	}
-	if endA-startA != budget {
-		t.Fatalf("expected 1 playhead window size %d, got %d (start=%d, end=%d)", budget, endA-startA, startA, endA)
+	if endA-startA != wantSingleSpan {
+		t.Fatalf("expected 1 playhead window size %d, got %d (start=%d, end=%d)", wantSingleSpan, endA-startA, startA, endA)
+	}
+	if spanned := (endA / base) - (startA / base) + 1; spanned > budget/base {
+		t.Fatalf("single playhead window spans %d chunks > budget %d chunks", spanned, budget/base)
 	}
 
-	// Add second playhead
-	r.SetPlayhead(pathB, 16*1024*1024)
+	// Add second playhead: effectiveBudget=128MB, margin=min(32MB, 128MB/4)=32MB, lead=64MB -> [0, 96MB].
+	r.SetPlayhead(pathB, 32*1024*1024)
 	if count := r.PlayheadCount(); count != 2 {
 		t.Fatalf("expected 2 playheads, got %d", count)
 	}
 
 	startA2, endA2, okA2 := r.protectedWindow(pathA, r.PlayheadCount())
-	if !okA2 || endA2-startA2 != budget/2 {
-		t.Fatalf("expected pathA window size %d for 2 playheads, got %d (ok=%v)", budget/2, endA2-startA2, okA2)
+	if !okA2 || endA2-startA2 != wantSplitSpan {
+		t.Fatalf("expected pathA window size %d for 2 playheads, got %d (ok=%v)", wantSplitSpan, endA2-startA2, okA2)
 	}
 	startB, endB, okB := r.protectedWindow(pathB, r.PlayheadCount())
-	if !okB || endB-startB != budget/2 {
-		t.Fatalf("expected pathB window size %d for 2 playheads, got %d (ok=%v)", budget/2, endB-startB, okB)
+	if !okB || endB-startB != wantSplitSpan {
+		t.Fatalf("expected pathB window size %d for 2 playheads, got %d (ok=%v)", wantSplitSpan, endB-startB, okB)
+	}
+	if spanned := (endB / base) - (startB / base) + 1; spanned > (budget/2)/base {
+		t.Fatalf("split playhead window spans %d chunks > half budget %d chunks", spanned, (budget/2)/base)
 	}
 
-	// Delete pathA playhead -> pathB window should restore to full budget
+	// Delete pathA playhead -> pathB window restores to full single-playhead span.
 	r.DeletePlayhead(pathA)
 	if count := r.PlayheadCount(); count != 1 {
 		t.Fatalf("expected 1 playhead, got %d", count)
 	}
 
 	startB2, endB2, okB2 := r.protectedWindow(pathB, r.PlayheadCount())
-	if !okB2 || endB2-startB2 != budget {
-		t.Fatalf("expected restored window size %d for pathB, got %d (ok=%v)", budget, endB2-startB2, okB2)
+	if !okB2 || endB2-startB2 != wantSingleSpan {
+		t.Fatalf("expected restored window size %d for pathB, got %d (ok=%v)", wantSingleSpan, endB2-startB2, okB2)
 	}
 }
 
@@ -103,4 +113,117 @@ func TestRAM_GlobalEvictionHardCapWithTwoPlayheads(t *testing.T) {
 	if r.Exists(pathB, 3*base) {
 		t.Fatalf("furthest chunk 3 for %s was not evicted", pathB)
 	}
+}
+
+func TestRAM_EvictFurthestOverBudget_TwoTierAndPreserveOnce(t *testing.T) {
+	t.Run("RewindEvictedBeforeFurtherForwardChunks", func(t *testing.T) {
+		const (
+			base   = int64(1 << 20)
+			budget = 64 * base
+			path   = "/movies/two_tier.mkv"
+		)
+		r := NewRAM(base, budget, nil)
+		r.SetPlayhead(path, 10*base)
+
+		chunk := make([]byte, base)
+		// Rewind chunks 0..9 (distance <= 10*base), playhead chunk 10, forward chunks 11..40 (distance up to 29*base).
+		for i := int64(0); i <= 40; i++ {
+			r.Put(path, i*base, (i+1)*base-1, chunk)
+		}
+
+		evicted := map[evictionGroup]int64{}
+		r.evictFurthestOverBudget(37*base, evicted, nil)
+
+		if got := r.Used(); got != 37*base {
+			t.Fatalf("Used() = %d, want %d", got, 37*base)
+		}
+		// Oldest 4 rewind chunks (0..3) must be evicted first.
+		for i := int64(0); i < 4; i++ {
+			if r.Exists(path, i*base) {
+				t.Fatalf("expected oldest rewind chunk %d to be evicted", i)
+			}
+		}
+		// Remaining rewind chunks (4..9), playhead (10), and all forward chunks (11..40) must remain intact.
+		for i := int64(4); i <= 40; i++ {
+			if !r.Exists(path, i*base) {
+				t.Fatalf("expected chunk %d to remain intact", i)
+			}
+		}
+	})
+
+	t.Run("ForwardTrimFromFarEndWithoutHoles", func(t *testing.T) {
+		const (
+			base = int64(1 << 20)
+			path = "/movies/forward_trim.mkv"
+		)
+		r := NewRAM(base, 16*base, nil)
+		r.SetPlayhead(path, 0)
+
+		chunk := make([]byte, base)
+		for i := int64(0); i < 7; i++ {
+			r.Put(path, i*base, (i+1)*base-1, chunk)
+		}
+
+		r.UpdateConfig(base, 4*base)
+		r.WaitEviction()
+
+		if got := r.Used(); got != 4*base {
+			t.Fatalf("Used() = %d, want %d", got, 4*base)
+		}
+		for i := int64(0); i < 4; i++ {
+			if !r.Exists(path, i*base) {
+				t.Fatalf("expected contiguous forward chunk %d to remain cached", i)
+			}
+		}
+		for i := int64(4); i < 7; i++ {
+			if r.Exists(path, i*base) {
+				t.Fatalf("expected furthest forward chunk %d to be evicted", i)
+			}
+		}
+	})
+
+	t.Run("PreserveOnceSurvivesRunGlobalEviction", func(t *testing.T) {
+		const (
+			base = int64(1 << 20)
+			path = "/movies/preserve_once.mkv"
+		)
+		r := NewRAM(base, 3*base, nil)
+		r.SetRewindMargin(base)
+		r.SetPlayhead(path, base)
+
+		chunk := make([]byte, base)
+		// Under budget=3*base, rewindMargin=base, playhead=base: protectedWindow=[0, 2*base],
+		// so chunks 0 ([0, base-1]), 1 ([base, 2*base-1]), and 2 ([2*base, 3*base-1]) are all protected.
+		r.Put(path, 0, base-1, chunk)
+		r.Put(path, base, 2*base-1, chunk)
+		r.Put(path, 2*base, 3*base-1, chunk)
+
+		// Lower budget to 2*base without changing rewindMargin so runGlobalEviction enters evictFurthestOverBudget.
+		r.budget.Store(2 * base)
+
+		// Mark Tier 0 chunk 0 with preserveOnce; without propagation, Tier 0 chunk 0 would be evicted before Tier 1 chunk 2.
+		k0 := r.chunkKey(path, 0)
+		sh0 := r.shardForKey(k0)
+		sh0.mu.Lock()
+		sh0.buffers[k0].preserveOnce = true
+		sh0.mu.Unlock()
+
+		r.runGlobalEviction()
+
+		if got := r.Used(); got != 2*base {
+			t.Fatalf("Used() = %d, want %d", got, 2*base)
+		}
+		if !r.Exists(path, 0) {
+			t.Fatalf("expected preserveOnce chunk 0 to survive first over-budget pass")
+		}
+		if r.Exists(path, 2*base) {
+			t.Fatalf("expected non-preserved chunk 2 to be evicted instead of preserveOnce chunk 0")
+		}
+		sh0.mu.RLock()
+		stillSet := sh0.buffers[k0].preserveOnce
+		sh0.mu.RUnlock()
+		if stillSet {
+			t.Fatalf("expected preserveOnce flag on chunk 0 to be cleared after runGlobalEviction")
+		}
+	})
 }

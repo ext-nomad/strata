@@ -288,9 +288,9 @@ func TestE2E_Shield_HoldsUnderPauseAndBackpressure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const pieceLen = 8 * 1024 * 1024
 		const fileSize = 192 * 1024 * 1024 // 24 pieces of 8 MB
-		// For TotalMemoryMB=256 (FuseBudgetMB=160MB, RewindWindow=40MB, leadLimit=120MB) -> SwarmBackpressure trips at 128MB (pieces 0..15).
-		const cutoffPiece = 16
-		const firstBadPiece = 14 // pieces 14 and 15 (112..128MB)
+		// For TotalMemoryMB=256 (FuseBudgetMB=160MB, RewindWindow=40MB, slack=32MB, leadLimit=88MB) -> SwarmBackpressure trips at 80MB (pieces 0..9).
+		const cutoffPiece = 10
+		const firstBadPiece = 8 // pieces 8 and 9 (64..80MB)
 
 		media := e2e.NewMedia("shield_holds_under_bp", fileSize, pieceLen)
 		trueVal := true
@@ -329,8 +329,8 @@ func TestE2E_Shield_HoldsUnderPauseAndBackpressure(t *testing.T) {
 
 		sendPlay(t, env, handle.Path())
 
-		// Read initial 256 KiB and immediately pause so the pump fills [0..128MB),
-		// hits corruption on pieces 14-15, activates STRICT, bans poisoner, and stops at SwarmBackpressure
+		// Read initial 256 KiB and immediately pause so the pump fills [0..80MB),
+		// hits corruption on pieces 8-9, activates STRICT, bans poisoner, and stops at SwarmBackpressure
 		// with at most 2 verified pieces (< minCleanVerifiedPieces=4).
 		if _, err := handle.ReadRange(ctx, 0, 256*1024); err != nil {
 			t.Fatalf("initial read failed: %v", err)

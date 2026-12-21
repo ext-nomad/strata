@@ -169,6 +169,33 @@ func RewindWindow(budget, chunkSize, rewindPct int64) int64 {
 	return window
 }
 
+// LeadWindowFromRewind computes the forward L1 window in bytes from an effective
+// L1 budget, chunk size, and rewind window in bytes. It subtracts 2*chunkSize of
+// chunk-alignment slack so [playhead-rewind, playhead+lead] never spans more than
+// budget/chunkSize chunks for any unaligned playhead. For small budgets, it preserves
+// a floor of min(chunkSize, budget-rewind).
+func LeadWindowFromRewind(budget, chunkSize, rewindBytes int64) int64 {
+	if budget <= 0 {
+		return 0
+	}
+	if chunkSize <= 0 {
+		chunkSize = DefaultChunkSize
+	}
+	if rewindBytes < 0 {
+		rewindBytes = 0
+	}
+	remaining := budget - rewindBytes
+	if remaining <= 0 {
+		return 0
+	}
+	lead := remaining - 2*chunkSize
+	floor := min(chunkSize, remaining)
+	if lead < floor {
+		lead = floor
+	}
+	return lead
+}
+
 // CalculatePumpLeadLimit computes the forward buffering budget before backpressure throttles the swarm.
 func CalculatePumpLeadLimit(budget, chunkSize, rewindGuardPct int64) int64 {
 	if budget <= 0 {
@@ -177,11 +204,7 @@ func CalculatePumpLeadLimit(budget, chunkSize, rewindGuardPct int64) int64 {
 	if chunkSize <= 0 {
 		chunkSize = DefaultChunkSize
 	}
-	lead := budget - RewindWindow(budget, chunkSize, rewindGuardPct)
-	if lead < 0 {
-		lead = 0
-	}
-	return lead
+	return LeadWindowFromRewind(budget, chunkSize, RewindWindow(budget, chunkSize, rewindGuardPct))
 }
 
 // CheckCacheCoupling verifies that Swarm's BitTorrent cache size is appropriately

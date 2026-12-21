@@ -244,3 +244,56 @@ func TestClampPumpConcurrency_NeverBelowOne(t *testing.T) {
 		t.Fatalf("expected at least one pump, got %d", got)
 	}
 }
+
+func TestCalculatePumpLeadLimit_ChunkAlignmentInvariant(t *testing.T) {
+	const mb = int64(1024 * 1024)
+	budgets := []int64{48 * mb, 56 * mb, 64 * mb, 128 * mb, 160 * mb, 384 * mb, 408 * mb, 816 * mb, 839 * mb, 1024 * mb, 2048 * mb}
+	chunkSizes := []int64{8 * mb, 15 * mb, 16 * mb}
+	rewindPcts := []int64{5, 15, 25}
+
+	for _, budget := range budgets {
+		for _, chunkSize := range chunkSizes {
+			maxChunks := budget / chunkSize
+			for _, pct := range rewindPcts {
+				rewind := RewindWindow(budget, chunkSize, pct)
+				lead := CalculatePumpLeadLimit(budget, chunkSize, pct)
+				if budget >= 3*chunkSize {
+					if lead < chunkSize {
+						t.Fatalf("budget=%dMB chunk=%dMB pct=%d: lead=%d < chunkSize=%d",
+							budget/mb, chunkSize/mb, pct, lead, chunkSize)
+					}
+					probeOffsets := []int64{
+						0,
+						1,
+						chunkSize / 3,
+						chunkSize - 1,
+						chunkSize,
+						chunkSize + 1,
+						2*chunkSize - 1,
+						2 * chunkSize,
+						2*chunkSize + 1,
+						3*chunkSize - 1,
+					}
+					for _, rel := range probeOffsets {
+						playhead := rewind + rel
+						protStart := playhead - rewind
+						protEnd := playhead + lead
+						spanned := (protEnd / chunkSize) - (protStart / chunkSize) + 1
+						if spanned > maxChunks {
+							t.Fatalf("budget=%dMB chunk=%dMB pct=%d playhead=%d: protected window [%d, %d] spans %d chunks > max %d",
+								budget/mb, chunkSize/mb, pct, playhead, protStart, protEnd, spanned, maxChunks)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Small-budget floor preserves at least one chunk instead of collapsing to 0.
+	for _, budget := range []int64{32 * mb, 48 * mb} {
+		lead := CalculatePumpLeadLimit(budget, 16*mb, 15)
+		if lead < 16*mb {
+			t.Fatalf("small budget %dMB with 16MB chunk collapsed lead to %d, want >= 16MB", budget/mb, lead)
+		}
+	}
+}

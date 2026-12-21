@@ -515,3 +515,49 @@ func TestPump_StoppedParksAndReleasesBackpressure(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 	}
 }
+
+func TestPump_PausedDoesNotExceedLeadLimitAndEngagesBackpressure(t *testing.T) {
+	var maxOff atomic.Int64
+	maxOff.Store(-1)
+	rd := &mockControlChunkReader{
+		readAtFn: func(p []byte, off int64) (int, error) {
+			end := off + int64(len(p))
+			for {
+				cur := maxOff.Load()
+				if end <= cur || maxOff.CompareAndSwap(cur, end) {
+					break
+				}
+			}
+			return len(p), nil
+		},
+	}
+
+	// Budget 96MB, default chunk 16MB, rewind 24MB, 2*chunk slack 32MB -> leadLimit = 40MB.
+	// Paused pump must stop at 32MB (since 32MB + 16MB > 40MB) and assert backpressure.
+	p := NewPump(PumpConfig{
+		Path:            "/movies/paused_limit.mkv",
+		Size:            256 << 20,
+		ReadAheadBudget: 96 << 20,
+		Reader:          rd,
+		IsConfirmed:     func() bool { return true },
+		IsPaused:        func(bool) bool { return true },
+	})
+	p.UpdatePlayerOffset(0)
+	p.Start()
+	defer p.Stop()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !rd.IsBackpressure() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for backpressure while paused (effOff=%dMB)", p.EffectiveOffset()>>20)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	if got := p.EffectiveOffset(); got != 32<<20 {
+		t.Fatalf("paused pump EffectiveOffset = %dMB, want 32MB", got>>20)
+	}
+	if got := maxOff.Load(); got > 32<<20 {
+		t.Fatalf("paused pump fetched past leadLimit: maxOff = %dMB, want <= 32MB", got>>20)
+	}
+}

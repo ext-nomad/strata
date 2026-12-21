@@ -541,7 +541,7 @@ func (p *Pump) run(ctx context.Context, doneChan chan struct{}) {
 			continue
 		}
 
-		if !step.isPaused && p.playerWatching() && !step.isStarving && step.diff+chunkSize > step.leadLimit {
+		if (step.isPaused || p.playerWatching()) && !step.isStarving && step.diff+chunkSize > step.leadLimit {
 			waitDur := 25 * time.Millisecond
 			if step.demandRate > 0 {
 				excess := step.diff + chunkSize - step.leadLimit

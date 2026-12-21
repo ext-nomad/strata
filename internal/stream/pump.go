@@ -595,8 +595,13 @@ func (p *Pump) reconcileSwarm(now time.Time, chunkSize int64, allowScanThrottle 
 		rd.UpdatePriorityWindow(effectivePlayer, warmupCov, offset, p.cfg.Size)
 		rd.SetDeadlineState(effectivePlayer, demandRate, isPaused)
 		if bpChanged && logger != nil {
-			logger.Printf("[SwarmBackpressure] ON for %s: lead %dMB >= limit %dMB",
-				base, leadBytes>>20, leadLimit>>20)
+			if leadBytes < leadLimit {
+				logger.Printf("[SwarmBackpressure] ON for %s: paused at lead %dMB (next %dMB chunk exceeds limit %dMB)",
+					base, leadBytes>>20, chunkSize>>20, leadLimit>>20)
+			} else {
+				logger.Printf("[SwarmBackpressure] ON for %s: lead %dMB >= limit %dMB",
+					base, leadBytes>>20, leadLimit>>20)
+			}
 		}
 		return swarmStepResult{
 			hardStop:     true,
