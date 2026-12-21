@@ -292,6 +292,8 @@ func (p *PeerConn) getDesiredRequestState() (desired desiredRequestState) {
 	t.logPieceRequestOrder()
 	// Caller-provided allocation for roaring bitmap iteration.
 	var it typedRoaring.Iterator[RequestIndex]
+	now := time.Now()
+	stealerLive := t.isLivePeerLocked(p, now)
 	t.getRequestablePieces(
 		func(ih metainfo.Hash, pieceIndex int, pieceExtra requestStrategy.PieceRequestOrderState) (bool, bool) {
 			if ih != *t.canonicalShortInfohash() {
@@ -326,7 +328,7 @@ func (p *PeerConn) getDesiredRequestState() (desired desiredRequestState) {
 					return
 				}
 				requestingPeer := t.requestingPeer(r)
-				if requestingPeer == nil || requestingPeer == p {
+				if requestingPeer == nil || requestingPeer == p || (stealerLive && t.isStuckNowRequestLocked(r, requestingPeer, now)) {
 					if len(requestHeap.requestIndexes) < candidateLimit {
 						requestHeap.requestIndexes = append(requestHeap.requestIndexes, r)
 					}
@@ -482,6 +484,7 @@ func (p *PeerConn) applyRequestState(next desiredRequestState) {
 	originalRequestCount := current.Requests.GetCardinality()
 	maxReq := p.nominalMaxRequests()
 	now := time.Now()
+	stealerLive := t.isLivePeerLocked(p, now)
 	var earliestRetryDelay time.Duration
 	recordRetry := func(d time.Duration) {
 		if d <= 0 {
@@ -525,12 +528,19 @@ func (p *PeerConn) applyRequestState(next desiredRequestState) {
 				}
 				continue
 			}
-			if !stealQueuePermitted(string(p.needRequestUpdate), diff, p.lastUsefulChunkReceived, existing.lastUsefulChunkReceived) {
-				continue
-			}
-			if rem := t.stealRequestGraceRemaining(req, existing, urgent, now); rem > 0 {
-				recordRetry(rem)
-				continue
+			stuckNow := stealerLive && t.isStuckNowRequestLocked(req, existing, now)
+			if stuckNow {
+				urgent = true
+				existing.stuckRescueCount++
+				existing.lastStuckPiece = t.pieceIndexOfRequestIndex(req)
+			} else {
+				if !stealQueuePermitted(string(p.needRequestUpdate), diff, p.lastUsefulChunkReceived, existing.lastUsefulChunkReceived) {
+					continue
+				}
+				if rem := t.stealRequestGraceRemaining(req, existing, urgent, now); rem > 0 {
+					recordRetry(rem)
+					continue
+				}
 			}
 			torrent.Add("requests stolen", 1)
 			if urgent {

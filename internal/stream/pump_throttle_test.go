@@ -1,10 +1,15 @@
 package stream
 
 import (
+	"context"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"strata/internal/cache"
 	"strata/internal/policy"
+	"strata/pkg/logging"
 )
 
 func TestL2BurstPace(t *testing.T) {
@@ -164,5 +169,161 @@ func TestNextPumpSubstepEnd_MultiFileOffsetAlignment(t *testing.T) {
 	// Clamp to fileEnd when fileEnd is nearer than piece boundary.
 	if got := nextPumpSubstepEnd(0, 256<<10, stepSize, pieceLen, fileOffset); got != 256<<10 {
 		t.Fatalf("offset=0 with fileEnd=256KiB: got %d, want %d", got, 256<<10)
+	}
+}
+
+func TestPump_SkipCoveredChunksCoalescesThrottleReconcile(t *testing.T) {
+	const (
+		path        = "/movies/skip_coalesce.mkv"
+		fileSize    = int64(512 << 20)
+		coveredSize = int64(128 << 20) // 8 * 16 MiB chunks
+	)
+
+	logBuf := &lockedLogBuffer{}
+	ram := cache.NewRAM(16<<20, 256<<20, logging.New("test-ram"))
+	store := cache.NewStore(ram, nil)
+	mgr := NewManager(ManagerConfig{
+		Cache:  store,
+		Logger: logging.New("test-mgr", logBuf),
+	})
+	defer mgr.Close()
+
+	ram.Put(path, 0, coveredSize-1, make([]byte, coveredSize))
+
+	firstReadCh := make(chan int64, 1)
+	releaseRead := make(chan struct{})
+	var firstOnce sync.Once
+	rd := &mockControlChunkReader{
+		readAtFn: func(p []byte, off int64) (int, error) {
+			firstOnce.Do(func() { firstReadCh <- off })
+			<-releaseRead
+			return 0, context.Canceled
+		},
+	}
+
+	p := NewPump(PumpConfig{
+		Path:            path,
+		Size:            fileSize,
+		ReadAheadBudget: 256 << 20,
+		Cache:           store,
+		Manager:         mgr,
+		Reader:          rd,
+		IsConfirmed:     func() bool { return true },
+		PlayerRate:      func() float64 { return 1 << 20 },
+	})
+	p.UpdatePlayerOffset(0)
+	p.Start()
+	defer func() {
+		close(releaseRead)
+		p.Stop()
+	}()
+
+	var firstOff int64
+	select {
+	case firstOff = <-firstReadCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first ReadAt after covered skip")
+	}
+
+	if firstOff != coveredSize {
+		t.Fatalf("first ReadAt offset = %dMB, want %dMB", firstOff>>20, coveredSize>>20)
+	}
+
+	rd.mu.Lock()
+	ctrlCalls := len(rd.controls)
+	rd.mu.Unlock()
+	if ctrlCalls != 1 {
+		t.Fatalf("expected ApplyControl called once before first ReadAt, got %d", ctrlCalls)
+	}
+
+	throttleLines := 0
+	for _, line := range strings.Split(logBuf.String(), "\n") {
+		if strings.Contains(line, "[SwarmThrottle]") {
+			throttleLines++
+		}
+	}
+	if throttleLines > 1 {
+		t.Fatalf("expected <= 1 [SwarmThrottle] log line, got %d:\n%s", throttleLines, logBuf.String())
+	}
+}
+
+func TestPump_SwarmThrottleInfoLogsOnlyModeTransitions(t *testing.T) {
+	prevDebug := logging.IsDebug()
+	defer logging.SetDebug(prevDebug)
+
+	runSequence := func(debug bool) string {
+		logging.SetDebug(debug)
+		logBuf := &lockedLogBuffer{}
+		mgr := NewManager(ManagerConfig{
+			Logger: logging.New("test-mgr", logBuf),
+		})
+		defer mgr.Close()
+
+		rd := &mockControlChunkReader{}
+		const chunkSize = int64(16 << 20)
+		p := NewPump(PumpConfig{
+			Path:            "/movies/throttle_modes.mkv",
+			Size:            2 << 30,
+			ReadAheadBudget: 816 << 20,
+			Manager:         mgr,
+			Reader:          rd,
+			IsConfirmed:     func() bool { return true },
+			PlayerRate:      func() float64 { return 2 << 20 },
+		})
+		p.UpdatePlayerOffset(0)
+		leadLimit, _ := p.leadLimits(chunkSize, 2<<20)
+
+		ratios := []float64{
+			0.20, // unconstrained
+			0.38, // engaged (+70%)
+			0.46, // engaged (+50%, intermediate)
+			0.54, // engaged (+30%, intermediate)
+			0.73, // braking (-20%)
+			0.85, // braking (-50%, intermediate)
+			1.00, // backpressure ON
+			0.50, // backpressure OFF (+40%)
+			0.20, // unconstrained
+		}
+		now := time.Now()
+		for _, ratio := range ratios {
+			p.downloadOff.Store(int64(float64(leadLimit) * ratio))
+			p.reconcileSwarm(now, chunkSize, false)
+		}
+		return logBuf.String()
+	}
+
+	infoLog := runSequence(false)
+	for _, want := range []string{
+		"[SwarmThrottle] +70%",
+		"[SwarmThrottle] -20%",
+		"[SwarmBackpressure] ON",
+		"[SwarmBackpressure] OFF",
+		"(applying SwarmThrottle +40%",
+		"[SwarmThrottle] unconstrained",
+	} {
+		if !strings.Contains(infoLog, want) {
+			t.Fatalf("expected INFO log to contain %q, got:\n%s", want, infoLog)
+		}
+	}
+	for _, forbid := range []string{
+		"[SwarmThrottle] +50%",
+		"[SwarmThrottle] +30%",
+		"[SwarmThrottle] -50%",
+		"[SwarmThrottle] +40%",
+	} {
+		if strings.Contains(infoLog, forbid) {
+			t.Fatalf("expected INFO log NOT to contain %q, got:\n%s", forbid, infoLog)
+		}
+	}
+
+	debugLog := runSequence(true)
+	for _, want := range []string{
+		"[SwarmThrottle] +50%",
+		"[SwarmThrottle] +30%",
+		"[SwarmThrottle] -50%",
+	} {
+		if !strings.Contains(debugLog, want) {
+			t.Fatalf("expected DEBUG log to contain %q, got:\n%s", want, debugLog)
+		}
 	}
 }

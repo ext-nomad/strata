@@ -18,6 +18,7 @@ const (
 	rateTau                = 15 * time.Second
 	rateTauUp              = 5 * time.Second
 	baseDrainRateLimit     = 3.0 * 1024 * 1024  // 3 MB/s cap for cold start and single-window bursts
+	minCycleDrainRate      = 256 * 1024         // 256 KB/s floor for sustained cycleCap
 	maxDrainRateLimit      = 25.0 * 1024 * 1024 // 25 MB/s (200 Mbps) sanity ceiling
 	seekJumpThreshold      = int64(8 << 20)     // 8 MiB discontinuity resets the rate window
 	cycleRateMinWindow     = 30 * time.Second   // minimum window before cycleRate is considered valid
@@ -284,9 +285,12 @@ func (ps *PlaybackState) IsConfirmedPlayback() bool {
 
 // OnRead updates activity tracking when a read is performed.
 func (ps *PlaybackState) OnRead(off int64, n int, isPlayer bool) {
+	ps.onReadAt(time.Now(), off, n, isPlayer)
+}
+
+func (ps *PlaybackState) onReadAt(now time.Time, off int64, n int, isPlayer bool) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
-	now := time.Now()
 	prevReadAt := ps.LastReadAt
 	wasPaused := ps.InferredPaused || ps.IsPaused
 
@@ -329,7 +333,7 @@ func (ps *PlaybackState) OnRead(off int64, n int, isPlayer bool) {
 			var cycleCap float64
 			if cycleElapsed := now.Sub(ps.cycleStart).Seconds(); cycleElapsed >= cycleRateMinWindow.Seconds() && ps.cycleBytes > 0 {
 				cycleRate := float64(ps.cycleBytes) / cycleElapsed
-				cycleCap = min(maxDrainRateLimit, max(baseDrainRateLimit, cycleRate*cycleRateHeadroomMult))
+				cycleCap = min(maxDrainRateLimit, max(minCycleDrainRate, cycleRate*cycleRateHeadroomMult))
 			}
 			ps.cycleBytes += int64(n)
 			if now.Sub(ps.cycleStart) >= cycleRateRollWindow {
@@ -339,7 +343,7 @@ func (ps *PlaybackState) OnRead(off int64, n int, isPlayer bool) {
 			}
 
 			if ps.lastRateUpdate.IsZero() || longIdle {
-				if longIdle && cycleCap > 0 && ps.DrainRateEWMA > cycleCap {
+				if longIdle && cycleCap > 0 && (ps.DrainRateEWMA <= 0 || ps.DrainRateEWMA > cycleCap) {
 					ps.DrainRateEWMA = cycleCap
 				}
 				ps.lastRateUpdate = now

@@ -520,4 +520,147 @@ func TestE2E_Swarm_TailHedging(t *testing.T) {
 			stopAndWaitZeroLeak(t, env, media.Hash, handle)
 		})
 	})
+
+	t.Run("PostSeekNoFalseCircuitTrip", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const pieceLen = 2 * 1024 * 1024
+			media := e2e.NewMedia("post_seek_no_false_cb", 256*1024*1024, pieceLen)
+			env := e2e.NewEnv(t, e2e.Config{
+				TotalMemoryMB:     256,
+				StealRequestGrace: 15 * time.Second,
+				DisableWarmup:     true,
+			})
+			defer env.Close()
+
+			for i := 1; i <= 3; i++ {
+				env.Swarm().SpawnPeer(e2e.PeerOptions{
+					IP:    fmt.Sprintf("10.10.20.%d", i),
+					Media: []*e2e.Media{media},
+				})
+			}
+			peerStall := env.Swarm().SpawnPeer(e2e.PeerOptions{
+				IP:    "10.10.20.99",
+				Media: []*e2e.Media{media},
+			})
+			for p := 80; p <= 95; p++ {
+				peerStall.SetPieceStall(p, true)
+			}
+
+			env.RegisterMedia(media)
+
+			ctx := context.Background()
+			handle := mustOpen(t, ctx, env, media)
+			defer handle.Close()
+
+			sendPlay(t, env, handle.Path())
+
+			// Read 0..32 MB over 17.6s so hedgeColdSwarmGracePeriod (15s) elapses and chunkP95 warms up.
+			mustReadSeq(t, ctx, handle, media, 0, 32*1024*1024, 1024*1024, 550*time.Millisecond)
+
+			// Hard forward seek to 160 MB (piece 80) and read 16 pieces while peerStall stalls pieces 80..95.
+			mustReadSeq(t, ctx, handle, media, 160*1024*1024, 192*1024*1024, pieceLen, 0)
+
+			snap := env.Snapshot(media.Hash)
+			if snap.HedgeCircuitOpen {
+				t.Fatalf("expected HedgeCircuitOpen == false after post-seek hedge burst (HedgeTriggers=%d)", snap.HedgeTriggers)
+			}
+
+			stopAndWaitZeroLeak(t, env, media.Hash, handle)
+		})
+	})
+}
+
+func TestE2E_Swarm_StuckNowChunkRescuedAndDeadPeerEjectedUnderBraking(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const pieceLen = 4 * 1024 * 1024
+		media := e2e.NewMedia("stuck_now_braking", 256*1024*1024, pieceLen)
+		env := e2e.NewEnv(t, e2e.Config{
+			TotalMemoryMB:     256,
+			StealRequestGrace: 15 * time.Second,
+			DisableWarmup:     true,
+		})
+		defer env.Close()
+
+		for i := 1; i <= 2; i++ {
+			env.Swarm().SpawnPeer(e2e.PeerOptions{
+				IP:          fmt.Sprintf("10.10.30.%d", i),
+				Media:       []*e2e.Media{media},
+				PieceFilter: func(idx int) bool { return idx != 24 },
+			})
+		}
+		peerZombie := env.Swarm().SpawnPeer(e2e.PeerOptions{
+			IP:          "10.10.30.99",
+			Media:       []*e2e.Media{media},
+			PieceFilter: func(idx int) bool { return idx >= 24 },
+		})
+		for p := 24; p < 64; p++ {
+			peerZombie.SetPieceStall(p, true)
+		}
+
+		env.RegisterMedia(media)
+
+		ctx := context.Background()
+		handle := mustOpen(t, ctx, env, media)
+		defer handle.Close()
+
+		sendPlay(t, env, handle.Path())
+
+		// Read 0..32 MB at ~2 MB/s so demandRate stabilizes and pump fills to piece 24 (96 MB)
+		// with braking active and diff+chunkSize <= leadLimit (88 MB).
+		mustReadSeq(t, ctx, handle, media, 0, 32*1024*1024, 1024*1024, 500*time.Millisecond)
+
+		waitUntil(t, 30*time.Second, 100*time.Millisecond, func() bool {
+			snap := env.Snapshot(media.Hash)
+			return snap.PumpOffset >= 24*pieceLen && peerZombie.PieceRequestCount(24) >= 1 && snap.SwarmBraking
+		}, func() string {
+			snap := env.Snapshot(media.Hash)
+			return fmt.Sprintf("expected PumpOffset>=%dMB, zombie reqs>=1, SwarmBraking=true; got PumpOff=%dMB reqs=%d Braking=%v BP=%v",
+				(24*pieceLen)>>20, snap.PumpOffset>>20, peerZombie.PieceRequestCount(24), snap.SwarmBraking, snap.BackpressureActive)
+		})
+
+		snap := env.Snapshot(media.Hash)
+		if !snap.SwarmBraking {
+			t.Fatalf("expected SwarmBraking == true")
+		}
+		if snap.BackpressureActive {
+			t.Fatalf("expected BackpressureActive == false")
+		}
+		stolenBefore := snap.RequestsStolen
+
+		peerGood3 := env.Swarm().SpawnPeer(e2e.PeerOptions{
+			IP:    "10.10.30.3",
+			Media: []*e2e.Media{media},
+		})
+		env.AnnouncePeers(media.Hash, peerGood3)
+
+		// Piece 24 must be rescued and completed well below the 60s StreamReader timeout.
+		waitUntil(t, 25*time.Second, 100*time.Millisecond, func() bool {
+			return env.Snapshot(media.Hash).PumpOffset >= 25*pieceLen
+		}, func() string {
+			s := env.Snapshot(media.Hash)
+			return fmt.Sprintf("expected PumpOffset >= %dMB within 25s, got %dMB (Braking=%v BP=%v Stolen=%d Hedges=%d Eject=%d)",
+				(25*pieceLen)>>20, s.PumpOffset>>20, s.SwarmBraking, s.BackpressureActive, s.RequestsStolen, s.HedgeTriggers, s.EjectTotal)
+		})
+
+		snap = env.Snapshot(media.Hash)
+		if snap.RequestsStolen <= stolenBefore {
+			t.Fatalf("expected RequestsStolen > %d, got %d", stolenBefore, snap.RequestsStolen)
+		}
+		if snap.HedgeTriggers != 0 {
+			t.Fatalf("expected HedgeTriggers == 0 while braking, got %d", snap.HedgeTriggers)
+		}
+
+		// Dead zombie peer must be ejected even with < maxEstablishedConns-2 peers and while braking.
+		waitUntil(t, 35*time.Second, 200*time.Millisecond, func() bool {
+			return env.Snapshot(media.Hash).EjectTotal >= 1
+		}, func() string {
+			s := env.Snapshot(media.Hash)
+			return fmt.Sprintf("expected EjectTotal >= 1 within 35s, got %d (ActivePeers=%d Braking=%v Stolen=%d)",
+				s.EjectTotal, s.ActivePeers, s.SwarmBraking, s.RequestsStolen)
+		})
+
+		mustRead(t, ctx, handle, media, 24*pieceLen, pieceLen)
+
+		stopAndWaitZeroLeak(t, env, media.Hash, handle)
+	})
 }

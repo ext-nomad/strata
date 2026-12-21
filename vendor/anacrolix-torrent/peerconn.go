@@ -2121,7 +2121,7 @@ func (c *PeerConn) clearHedgedRequest(r RequestIndex) bool {
 		return false
 	}
 	delete(c.hedgedRequests, r)
-	if c.t != nil && c.t.hedgedRequests != nil && c.t.hedgedRequests[r] == c {
+	if c.t != nil && c.t.hedgedRequests != nil && c.t.hedgedRequests[r].peer == c {
 		delete(c.t.hedgedRequests, r)
 	}
 	return true
@@ -2129,7 +2129,7 @@ func (c *PeerConn) clearHedgedRequest(r RequestIndex) bool {
 
 func (c *PeerConn) clearAllHedgedRequests() {
 	for r := range c.hedgedRequests {
-		if c.t != nil && c.t.hedgedRequests != nil && c.t.hedgedRequests[r] == c {
+		if c.t != nil && c.t.hedgedRequests != nil && c.t.hedgedRequests[r].peer == c {
 			delete(c.t.hedgedRequests, r)
 		}
 		delete(c.hedgedRequests, r)
@@ -2187,8 +2187,8 @@ func (c *PeerConn) deleteRequest(r RequestIndex) bool {
 		return false
 	}
 	if c.t != nil && c.t.hedgedRequests != nil {
-		if hedger := c.t.hedgedRequests[r]; hedger != nil && hedger != c {
-			hedger.cancelHedgedRequest(r)
+		if hr, ok := c.t.hedgedRequests[r]; ok && hr.peer != nil && hr.peer != c {
+			hr.peer.cancelHedgedRequest(r)
 		} else {
 			delete(c.t.hedgedRequests, r)
 		}
@@ -2281,7 +2281,15 @@ func (c *PeerConn) checkReceivedChunk(req RequestIndex, msg *pp.Message, ppReq R
 			}
 		} else {
 			ChunksReceived.Add("unintended", 1)
-			c.clearHedgedRequest(req)
+			var hedgedAt time.Time
+			if c.t != nil && c.t.hedgedRequests != nil {
+				if hr, ok := c.t.hedgedRequests[req]; ok && hr.peer == c {
+					hedgedAt = hr.when
+				}
+			}
+			if c.clearHedgedRequest(req) && !hedgedAt.IsZero() && c.t != nil && !c.t.haveChunk(ppReq) {
+				c.t.onHedgeWon(hedgedAt, time.Now())
+			}
 		}
 	}
 

@@ -111,11 +111,14 @@ type Torrent struct {
 	chunkLatencySamples map[int64]*latencyRing
 
 	// hedgedRequests tracks which in-flight RequestIndexes have already been hedged once
-	hedgedRequests map[RequestIndex]*PeerConn
+	hedgedRequests map[RequestIndex]hedgedRequest
 
 	hedgeWatchdogRunning   atomic.Bool
 	hedgeCircuitOpen       atomic.Bool
 	hedgeCircuitResetTimer *time.Timer
+	hedgeGraceUntil        time.Time
+	hasDeadlineFirstPiece  bool
+	lastDeadlineFirstPiece int
 	hedgeWindowStart       atomic.Int64
 	hedgeWindowCount       atomic.Int64
 	hedgeTriggerCount      atomic.Int64
@@ -133,6 +136,8 @@ type Torrent struct {
 
 	lastPeerEwmaSampleAt time.Time
 	lastPeerEjectCheckAt time.Time
+	lastStuckCheckAt     time.Time
+	lastDeadPeerCheckAt  time.Time
 
 	// pieceDeadlines holds the playout deadline per piece as Unix milliseconds (0 = none)
 	pieceDeadlines map[int]int64

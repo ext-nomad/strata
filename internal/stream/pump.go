@@ -48,6 +48,15 @@ type PumpConfig struct {
 	OnExit      func(reachedEOF bool)
 }
 
+type throttleLogMode int32
+
+const (
+	throttleModeUnconstrained throttleLogMode = iota
+	throttleModeEngaged
+	throttleModeBraking
+	throttleModeBackpressure
+)
+
 type swarmStepResult struct {
 	hardStop      bool
 	stoppedParked bool
@@ -98,6 +107,7 @@ type Pump struct {
 	throttleEngaged      atomic.Bool
 	swarmThrottleEngaged atomic.Bool
 	lastThrottlePct      atomic.Int32
+	lastThrottleMode     atomic.Int32
 	watchdogMu           sync.Mutex
 	watchdog             *policy.StarvationWatchdog
 
@@ -466,6 +476,7 @@ func (p *Pump) reconcileSwarm(now time.Time, chunkSize int64, allowScanThrottle 
 		p.lastAppliedPaused.Store(false)
 		p.swarmThrottleEngaged.Store(false)
 		p.lastThrottlePct.Store(0)
+		p.lastThrottleMode.Store(int32(throttleModeUnconstrained))
 		if !p.stoppedParked {
 			p.stoppedParked = true
 			if bpChanged && logger != nil {
@@ -507,6 +518,7 @@ func (p *Pump) reconcileSwarm(now time.Time, chunkSize int64, allowScanThrottle 
 		p.lastAppliedPaused.Store(false)
 		p.swarmThrottleEngaged.Store(false)
 		p.lastThrottlePct.Store(0)
+		p.lastThrottleMode.Store(int32(throttleModeUnconstrained))
 		rd.ResetShield()
 		rd.Interrupt()
 		demandRate := p.currentDemandRate()
@@ -557,6 +569,7 @@ func (p *Pump) reconcileSwarm(now time.Time, chunkSize int64, allowScanThrottle 
 		p.lastAppliedPaused.Store(true)
 		p.swarmThrottleEngaged.Store(true)
 		p.lastThrottlePct.Store(-100)
+		p.lastThrottleMode.Store(int32(throttleModeBackpressure))
 		rd.UpdatePriorityWindow(effectivePlayer, warmupCov, offset, p.cfg.Size)
 		rd.SetDeadlineState(effectivePlayer, demandRate, true)
 		if bpChanged && logger != nil {
@@ -617,6 +630,7 @@ func (p *Pump) reconcileSwarm(now time.Time, chunkSize int64, allowScanThrottle 
 		p.lastAppliedPaused.Store(isPaused)
 		p.swarmThrottleEngaged.Store(true)
 		p.lastThrottlePct.Store(int32(decision.DisplayPct))
+		p.lastThrottleMode.Store(int32(throttleModeBackpressure))
 		rd.UpdatePriorityWindow(effectivePlayer, warmupCov, offset, p.cfg.Size)
 		rd.SetDeadlineState(effectivePlayer, demandRate, isPaused)
 		if bpChanged && logger != nil {
@@ -669,16 +683,28 @@ func (p *Pump) reconcileSwarm(now time.Time, chunkSize int64, allowScanThrottle 
 	}
 	p.swarmThrottleEngaged.Store(decision.Engaged)
 	p.lastThrottlePct.Store(int32(decision.DisplayPct))
-	if decision.Engaged != prevEngaged || (decision.Engaged && decision.DisplayPct != prevPct) {
-		if decision.Engaged {
-			if logger != nil {
-				logger.Printf("[SwarmThrottle] %+d%% for %s: lead %dMB, cap %d KB/s, demand %.1f KB/s",
-					decision.DisplayPct, base, leadBytes>>20, decision.RateLimitKB, demandRate/1024.0)
+	nextMode := throttleModeUnconstrained
+	if decision.Engaged {
+		if decision.DisplayPct < 0 {
+			nextMode = throttleModeBraking
+		} else {
+			nextMode = throttleModeEngaged
+		}
+	}
+	prevMode := throttleLogMode(p.lastThrottleMode.Swap(int32(nextMode)))
+	if logger != nil {
+		if nextMode != prevMode {
+			if !(bpActive && bpChanged) {
+				if decision.Engaged {
+					logger.Printf("[SwarmThrottle] %+d%% for %s: lead %dMB, cap %d KB/s, demand %.1f KB/s",
+						decision.DisplayPct, base, leadBytes>>20, decision.RateLimitKB, demandRate/1024.0)
+				} else {
+					logger.Printf("[SwarmThrottle] unconstrained for %s: lead %dMB", base, leadBytes>>20)
+				}
 			}
-		} else if prevEngaged {
-			if logger != nil {
-				logger.Printf("[SwarmThrottle] unconstrained for %s: lead %dMB", base, leadBytes>>20)
-			}
+		} else if decision.Engaged && decision.DisplayPct != prevPct {
+			logger.Debugf("[SwarmThrottle] %+d%% for %s: lead %dMB, cap %d KB/s, demand %.1f KB/s",
+				decision.DisplayPct, base, leadBytes>>20, decision.RateLimitKB, demandRate/1024.0)
 		}
 	}
 	rd.UpdatePriorityWindow(effectivePlayer, warmupCov, offset, p.cfg.Size)
@@ -715,6 +741,7 @@ func (p *Pump) clearSwarmControl() {
 	p.lastAppliedPaused.Store(false)
 	p.swarmThrottleEngaged.Store(false)
 	p.lastThrottlePct.Store(0)
+	p.lastThrottleMode.Store(int32(throttleModeUnconstrained))
 	if wasBP && p.cfg.Manager != nil && p.cfg.Manager.logger != nil {
 		p.cfg.Manager.logger.Printf("[SwarmBackpressure] OFF for %s: pump ended", filepath.Base(p.cfg.Path))
 	}

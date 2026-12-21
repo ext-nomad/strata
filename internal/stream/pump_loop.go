@@ -531,6 +531,35 @@ func (p *Pump) run(ctx context.Context, doneChan chan struct{}) {
 			}
 		}
 
+		for {
+			if p.cfg.Size > 0 && offset >= p.cfg.Size {
+				reachedEOF = true
+				return
+			}
+			nextBoundary := ((offset / chunkSize) + 1) * chunkSize
+			end := nextBoundary
+			if p.cfg.Size > 0 && end > p.cfg.Size {
+				end = p.cfg.Size
+			}
+			if p.cfg.UsesWarmup && p.cfg.Hash != "" && p.bridge.covers(p.cfg.Hash, p.cfg.FileID, offset, end) {
+				if metrics != nil {
+					metrics.CountWarmupSkipped()
+				}
+				offset = end
+				p.downloadOff.Store(offset)
+				continue
+			}
+			if p.cfg.Cache != nil && p.cfg.Cache.RAM() != nil && p.cfg.Cache.RAM().Covered(p.cfg.Path, offset, end-1) {
+				if p.cfg.UsesWarmup && p.cfg.Hash != "" {
+					p.bridge.completeHead(p.cfg.Path, p.cfg.Hash, p.cfg.FileID)
+				}
+				offset = end
+				p.downloadOff.Store(offset)
+				continue
+			}
+			break
+		}
+
 		step := p.reconcileSwarm(now, chunkSize, true)
 		if step.stoppedParked {
 			p.sleep(ctx, 200*time.Millisecond)
@@ -575,24 +604,6 @@ func (p *Pump) run(ctx context.Context, doneChan chan struct{}) {
 		if p.cfg.Size > 0 && offset >= p.cfg.Size {
 			reachedEOF = true
 			return
-		}
-
-		if p.cfg.UsesWarmup && p.cfg.Hash != "" && p.bridge.covers(p.cfg.Hash, p.cfg.FileID, offset, end) {
-			if metrics != nil {
-				metrics.CountWarmupSkipped()
-			}
-			offset = end
-			p.downloadOff.Store(offset)
-			continue
-		}
-
-		if p.cfg.Cache != nil && p.cfg.Cache.RAM() != nil && p.cfg.Cache.RAM().Covered(p.cfg.Path, offset, end-1) {
-			if p.cfg.UsesWarmup && p.cfg.Hash != "" {
-				p.bridge.completeHead(p.cfg.Path, p.cfg.Hash, p.cfg.FileID)
-			}
-			offset = end
-			p.downloadOff.Store(offset)
-			continue
 		}
 
 		if p.cfg.Manager != nil && p.cfg.Manager.flights != nil {

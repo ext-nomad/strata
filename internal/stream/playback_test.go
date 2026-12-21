@@ -109,3 +109,81 @@ func TestRegistry_FindActiveByHash_SkipsStoppedAndPrefersConfirmed(t *testing.T)
 		}
 	}
 }
+
+func TestPlaybackState_BurstyLowBitrateConvergesWithoutStickingAtBaseLimit(t *testing.T) {
+	reg := NewRegistry(WithLogger(nil))
+	ps := reg.GetOrCreate("/movies/bursty_1080p.mkv")
+	start := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	ps.ActivatePlayer("hash-bursty", 0, 4<<30, "", start)
+	ps.mu.Lock()
+	ps.ConfirmedAt = start
+	ps.mu.Unlock()
+
+	const (
+		stepBytes  = 4 << 20 // 4 MiB (< seekJumpThreshold of 8 MiB)
+		stepsBurst = 10      // 40 MiB per burst
+		stepDelay  = 400 * time.Millisecond
+		idleGap    = 45 * time.Second // > inferredPauseThreshold (40s)
+	)
+
+	now := start
+	var off int64
+	for cycle := 0; cycle < 6; cycle++ {
+		for s := 0; s < stepsBurst; s++ {
+			ps.onReadAt(now, off, stepBytes, true)
+			off += stepBytes
+			if s < stepsBurst-1 {
+				now = now.Add(stepDelay)
+			}
+		}
+		if cycle == 0 {
+			rate := ps.DrainRate()
+			if rate <= 0 || rate > baseDrainRateLimit {
+				t.Fatalf("cycle 0 cold-start DrainRate = %.1f KB/s, want (0, %.1f]", rate/1024.0, baseDrainRateLimit/1024.0)
+			}
+		}
+		now = now.Add(idleGap)
+	}
+	ps.onReadAt(now, off, stepBytes, true)
+
+	rateKB := ps.DrainRate() / 1024.0
+	if rateKB < 700 || rateKB > 1400 {
+		t.Fatalf("bursty playback DrainRate = %.1f KB/s, want within [700, 1400] KB/s", rateKB)
+	}
+}
+
+func TestPlaybackState_ShortBurstsWithLongIdleSeedDrainRateFromCycle(t *testing.T) {
+	reg := NewRegistry(WithLogger(nil))
+	ps := reg.GetOrCreate("/movies/short_bursts.mkv")
+	start := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	ps.ActivatePlayer("hash-short-burst", 0, 4<<30, "", start)
+	ps.mu.Lock()
+	ps.ConfirmedAt = start
+	ps.mu.Unlock()
+
+	const (
+		stepBytes  = 4 << 20 // 4 MiB (< seekJumpThreshold of 8 MiB)
+		stepsBurst = 9       // 36 MiB per burst
+		stepDelay  = 200 * time.Millisecond
+		idleGap    = 45 * time.Second // > inferredPauseThreshold (40s)
+	)
+
+	now := start
+	var off int64
+	for cycle := 0; cycle < 4; cycle++ {
+		for s := 0; s < stepsBurst; s++ {
+			ps.onReadAt(now, off, stepBytes, true)
+			off += stepBytes
+			if s < stepsBurst-1 {
+				now = now.Add(stepDelay)
+			}
+		}
+		now = now.Add(idleGap)
+	}
+	ps.onReadAt(now, off, stepBytes, true)
+
+	rateKB := ps.DrainRate() / 1024.0
+	if rateKB < 700 || rateKB > 1400 {
+		t.Fatalf("short-burst DrainRate = %.1f KB/s, want within [700, 1400] KB/s", rateKB)
+	}
+}

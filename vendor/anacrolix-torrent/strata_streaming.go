@@ -228,6 +228,13 @@ func (t *Torrent) setStreamDeadlines(firstPiece, numPieces int, first time.Time,
 	if t.pieceDeadlines == nil {
 		t.pieceDeadlines = make(map[int]int64, numPieces)
 	}
+	if !onlyEarlier && numPieces >= 2 {
+		if t.hasDeadlineFirstPiece && (firstPiece < t.lastDeadlineFirstPiece || firstPiece-t.lastDeadlineFirstPiece > hedgeSeekJumpPieces) {
+			t.onStreamSeekLocked(time.Now())
+		}
+		t.lastDeadlineFirstPiece = firstPiece
+		t.hasDeadlineFirstPiece = true
+	}
 	total := t.numPieces()
 	var changedPieces []pieceIndex
 	for n := 0; n < numPieces; n++ {

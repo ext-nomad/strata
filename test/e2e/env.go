@@ -94,6 +94,7 @@ type Snapshot struct {
 	RequestsStolen            int64
 	HedgeTriggers             int64
 	HedgeCircuitOpen          bool
+	SwarmBraking              bool
 	ChurnTotal                int64
 	EjectTotal                int64
 	BlocklistRejections       int64
@@ -713,6 +714,7 @@ func (env *Env) Snapshot(hash string) Snapshot {
 			snap.HalfOpenPeers = tor.Stats().HalfOpenPeers
 			snap.HedgeTriggers = tor.HedgeTriggerCount()
 			snap.HedgeCircuitOpen = tor.HedgeCircuitOpen()
+			snap.SwarmBraking = tor.IsSwarmBraking()
 			snap.ChurnTotal, _ = tor.PeerChurnCounts()
 			snap.EjectTotal = tor.PeerEjectCount()
 		}
@@ -728,6 +730,9 @@ func (env *Env) Snapshot(hash string) Snapshot {
 				snap.HedgeTriggers += tor.HedgeTriggerCount()
 				if tor.HedgeCircuitOpen() {
 					snap.HedgeCircuitOpen = true
+				}
+				if tor.IsSwarmBraking() {
+					snap.SwarmBraking = true
 				}
 				churn, _ := tor.PeerChurnCounts()
 				snap.ChurnTotal += churn

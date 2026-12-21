@@ -46,6 +46,8 @@ type (
 		closedCtx                     context.Context
 		closedCtxCancel               context.CancelFunc
 		lastUsefulChunkReceived       time.Time
+		stuckRescueCount              int
+		lastStuckPiece                pieceIndex
 		_chunksReceivedWhileExpecting int64
 		requestLatency                windowedMin
 		requestMeanLatency            *expAvgMeasurement
@@ -444,7 +446,7 @@ func (c *Peer) receiveChunkPrologue(msg *pp.Message) (_ *pendingChunkWrite, err 
 				if t.cl.config.AdaptivePipeline {
 					c.requestLatency.add(now, d)
 				}
-				if isUrgent && !t.swarmStartedAt.IsZero() && now.Sub(t.swarmStartedAt) >= hedgeColdSwarmGracePeriod && c._chunksReceivedWhileExpecting > 1 {
+				if isUrgent && !t.swarmStartedAt.IsZero() && !t.inHedgeGraceLocked(now) && c._chunksReceivedWhileExpecting > 1 {
 					t.recordLatency(int64(len(msg.Piece)), d)
 				}
 			}
@@ -481,6 +483,7 @@ func (c *Peer) receiveChunkPrologue(msg *pp.Message) (_ *pendingChunkWrite, err 
 		f(ReceivedUsefulDataEvent{c, msg})
 	}
 	c.lastUsefulChunkReceived = time.Now()
+	c.stuckRescueCount = 0
 
 	// Record that the chunk hasn't been written yet before we do anything with it.
 	pw := piece.incrementPendingWrites()

@@ -1798,7 +1798,7 @@
  	"time"
  
  	"github.com/RoaringBitmap/roaring/v2"
-@@ -36,13 +37,23 @@ type (
+@@ -36,13 +37,25 @@ type (
  		peerImpl  newHotPeerImpl
  		callbacks *Callbacks
  
@@ -1818,6 +1818,8 @@
 +		closedCtx                     context.Context
 +		closedCtxCancel               context.CancelFunc
 +		lastUsefulChunkReceived       time.Time
++		stuckRescueCount              int
++		lastStuckPiece                pieceIndex
 +		_chunksReceivedWhileExpecting int64
 +		requestLatency                windowedMin
 +		requestMeanLatency            *expAvgMeasurement
@@ -1829,7 +1831,7 @@
  
  		lastStartedExpectingToReceiveChunks time.Time
  		cumulativeExpectedToReceiveChunks   time.Duration
-@@ -409,12 +420,37 @@ func (c *Peer) receiveChunkPrologue(msg *pp.Message) (
+@@ -409,10 +422,35 @@ func (c *Peer) receiveChunkPrologue(msg *pp.Message) (
  		ChunksReceived.Add("while choked", 1)
  	}
  
@@ -1840,8 +1842,8 @@
  	if err != nil {
  		recordBlockForSmartBan()
  		return
- 	}
- 
++	}
++
 +	if intended && hasRS {
 +		if rsPeer := rs.peer.Value(); rsPeer != nil && rsPeer.peerPtr() == c {
 +			now := time.Now()
@@ -1857,17 +1859,15 @@
 +				if t.cl.config.AdaptivePipeline {
 +					c.requestLatency.add(now, d)
 +				}
-+				if isUrgent && !t.swarmStartedAt.IsZero() && now.Sub(t.swarmStartedAt) >= hedgeColdSwarmGracePeriod && c._chunksReceivedWhileExpecting > 1 {
++				if isUrgent && !t.swarmStartedAt.IsZero() && !t.inHedgeGraceLocked(now) && c._chunksReceivedWhileExpecting > 1 {
 +					t.recordLatency(int64(len(msg.Piece)), d)
 +				}
 +			}
 +		}
-+	}
-+
+ 	}
+ 
  	// Do we actually want this chunk?
- 	if t.haveChunk(ppReq) {
- 		// panic(fmt.Sprintf("%+v", ppReq))
-@@ -424,6 +460,16 @@ func (c *Peer) receiveChunkPrologue(msg *pp.Message) (
+@@ -424,6 +462,16 @@ func (c *Peer) receiveChunkPrologue(msg *pp.Message) (
  		return
  	}
  
@@ -1884,7 +1884,15 @@
  	piece := t.piece(ppReq.Index.Int())
  
  	c.modifyRelevantConnStats(add(1, func(cs *ConnStats) *Count { return &cs.ChunksReadUseful }))
-@@ -467,6 +513,9 @@ func (c *Peer) receiveChunkEpilogue(w *pendingChunkWri
+@@ -435,6 +483,7 @@ func (c *Peer) receiveChunkPrologue(msg *pp.Message) (
+ 		f(ReceivedUsefulDataEvent{c, msg})
+ 	}
+ 	c.lastUsefulChunkReceived = time.Now()
++	c.stuckRescueCount = 0
+ 
+ 	// Record that the chunk hasn't been written yet before we do anything with it.
+ 	pw := piece.incrementPendingWrites()
+@@ -467,6 +516,9 @@ func (c *Peer) receiveChunkEpilogue(w *pendingChunkWri
  func (c *Peer) receiveChunkEpilogue(w *pendingChunkWrite, err error) {
  	t := w.t
  	w.pw.decrementPendingWrites()
@@ -1894,7 +1902,7 @@
  	if err != nil {
  		c.logger.WithDefaultLevel(log.Error).Printf("writing received chunk %v: %v", w.req, err)
  		t.pendRequest(w.req)
-@@ -481,7 +530,7 @@ func (c *Peer) receiveChunkEpilogue(w *pendingChunkWri
+@@ -481,7 +533,7 @@ func (c *Peer) receiveChunkEpilogue(w *pendingChunkWri
  	c.onDirtiedPiece(w.index)
  
  	// We need to ensure the piece is only queued once, so only the last chunk writer gets this job.
@@ -2016,7 +2024,7 @@
  			}
  			c.peerChoking = true
  			c.updateExpectingChunks()
-@@ -1356,6 +1371,35 @@ func (c *PeerConn) setRetryUploadTimer(delay time.Dura
+@@ -1356,7 +1371,36 @@ func (c *PeerConn) setRetryUploadTimer(delay time.Dura
  		c.uploadTimer = time.AfterFunc(delay, c.tickleWriter)
  	} else {
  		c.uploadTimer.Reset(delay)
@@ -2045,13 +2053,14 @@
 +	defer c.locker().Unlock()
 +	if c.closed.IsSet() || c.t == nil || c.t.closed.IsSet() {
 +		return
-+	}
+ 	}
 +	numPending := maxRequests(c.requestState.Requests.GetCardinality() + c.requestState.Cancelled.GetCardinality())
 +	if numPending < c.nominalMaxRequests() {
 +		c.onNeedUpdateRequests("stealGraceElapsed")
- 	}
++	}
  }
  
+ // Also handles choking and unchoking of the remote peer.
 @@ -1806,7 +1850,31 @@ func (cn *PeerConn) nominalMaxRequests() maxRequests {
  
  // The actual value to use as the maximum outbound requests.
@@ -2122,7 +2131,7 @@
 +		return false
 +	}
 +	delete(c.hedgedRequests, r)
-+	if c.t != nil && c.t.hedgedRequests != nil && c.t.hedgedRequests[r] == c {
++	if c.t != nil && c.t.hedgedRequests != nil && c.t.hedgedRequests[r].peer == c {
 +		delete(c.t.hedgedRequests, r)
 +	}
 +	return true
@@ -2130,7 +2139,7 @@
 +
 +func (c *PeerConn) clearAllHedgedRequests() {
 +	for r := range c.hedgedRequests {
-+		if c.t != nil && c.t.hedgedRequests != nil && c.t.hedgedRequests[r] == c {
++		if c.t != nil && c.t.hedgedRequests != nil && c.t.hedgedRequests[r].peer == c {
 +			delete(c.t.hedgedRequests, r)
 +		}
 +		delete(c.hedgedRequests, r)
@@ -2177,8 +2186,8 @@
  		return false
  	}
 +	if c.t != nil && c.t.hedgedRequests != nil {
-+		if hedger := c.t.hedgedRequests[r]; hedger != nil && hedger != c {
-+			hedger.cancelHedgedRequest(r)
++		if hr, ok := c.t.hedgedRequests[r]; ok && hr.peer != nil && hr.peer != c {
++			hr.peer.cancelHedgedRequest(r)
 +		} else {
 +			delete(c.t.hedgedRequests, r)
 +		}
@@ -2186,7 +2195,7 @@
  	for _, f := range c.callbacks.DeletedRequest {
  		f(PeerRequestEvent{c.peerPtr(), c.t.requestIndexToRequest(r)})
  	}
-@@ -2148,11 +2273,15 @@ func (c *PeerConn) checkReceivedChunk(req RequestIndex
+@@ -2148,11 +2273,23 @@ func (c *PeerConn) checkReceivedChunk(req RequestIndex
  		// Request has been satisfied.
  		if c.deleteRequest(req) || c.requestState.Cancelled.CheckedRemove(req) {
  			intended = true
@@ -2198,7 +2207,15 @@
  			}
  		} else {
  			ChunksReceived.Add("unintended", 1)
-+			c.clearHedgedRequest(req)
++			var hedgedAt time.Time
++			if c.t != nil && c.t.hedgedRequests != nil {
++				if hr, ok := c.t.hedgedRequests[req]; ok && hr.peer == c {
++					hedgedAt = hr.when
++				}
++			}
++			if c.clearHedgedRequest(req) && !hedgedAt.IsZero() && c.t != nil && !c.t.haveChunk(ppReq) {
++				c.t.onHedgeWon(hedgedAt, time.Now())
++			}
  		}
  	}
  
@@ -2701,9 +2718,12 @@
  	}
  	candidateLimit := p.requestCandidateLimit()
  	var stealCandidates []RequestIndex
-@@ -257,13 +293,16 @@ func (p *PeerConn) getDesiredRequestState() (desired d
+@@ -256,14 +292,19 @@ func (p *PeerConn) getDesiredRequestState() (desired d
+ 	t.logPieceRequestOrder()
  	// Caller-provided allocation for roaring bitmap iteration.
  	var it typedRoaring.Iterator[RequestIndex]
++	now := time.Now()
++	stealerLive := t.isLivePeerLocked(p, now)
  	t.getRequestablePieces(
 -		func(ih metainfo.Hash, pieceIndex int, pieceExtra requestStrategy.PieceRequestOrderState) bool {
 +		func(ih metainfo.Hash, pieceIndex int, pieceExtra requestStrategy.PieceRequestOrderState) (bool, bool) {
@@ -2721,7 +2741,16 @@
  			requestHeap.pieceStates.Set(pieceIndex, pieceExtra)
  			allowedFast := p.peerAllowedFast.Contains(pieceIndex)
  			t.iterUndirtiedRequestIndexesInPiece(&it, pieceIndex, func(r requestStrategy.RequestIndex) {
-@@ -298,7 +337,7 @@ func (p *PeerConn) getDesiredRequestState() (desired d
+@@ -287,7 +328,7 @@ func (p *PeerConn) getDesiredRequestState() (desired d
+ 					return
+ 				}
+ 				requestingPeer := t.requestingPeer(r)
+-				if requestingPeer == nil || requestingPeer == p {
++				if requestingPeer == nil || requestingPeer == p || (stealerLive && t.isStuckNowRequestLocked(r, requestingPeer, now)) {
+ 					if len(requestHeap.requestIndexes) < candidateLimit {
+ 						requestHeap.requestIndexes = append(requestHeap.requestIndexes, r)
+ 					}
+@@ -298,7 +339,7 @@ func (p *PeerConn) getDesiredRequestState() (desired d
  					stealCandidates = append(stealCandidates, r)
  				}
  			})
@@ -2730,7 +2759,7 @@
  		},
  	)
  	requestHeap.requestIndexes = mergeRequestCandidates(
-@@ -332,10 +371,27 @@ func requestCandidateLimitFor(chunksPerPiece, nominalM
+@@ -332,10 +373,27 @@ func requestCandidateLimitFor(chunksPerPiece, nominalM
  }
  
  // Update requests if there's a reason assigned.
@@ -2758,12 +2787,13 @@
  	p.updateRequestsWithReason(p.needRequestUpdate)
  }
  
-@@ -424,60 +480,82 @@ func (p *PeerConn) applyRequestState(next desiredReque
+@@ -424,60 +482,90 @@ func (p *PeerConn) applyRequestState(next desiredReque
  
  	t := p.t
  	originalRequestCount := current.Requests.GetCardinality()
 +	maxReq := p.nominalMaxRequests()
 +	now := time.Now()
++	stealerLive := t.isLivePeerLocked(p, now)
 +	var earliestRetryDelay time.Duration
 +	recordRetry := func(d time.Duration) {
 +		if d <= 0 {
@@ -2821,23 +2851,32 @@
 -			// Steal a request that leaves us with one more request than the existing peer
 -			// connection if the stealer more recently received a chunk.
 -			if diff > 1 || (diff == 1 && !p.lastUsefulChunkReceived.After(existing.lastUsefulChunkReceived)) {
-+			if !stealQueuePermitted(string(p.needRequestUpdate), diff, p.lastUsefulChunkReceived, existing.lastUsefulChunkReceived) {
- 				continue
+-				continue
++			stuckNow := stealerLive && t.isStuckNowRequestLocked(req, existing, now)
++			if stuckNow {
++				urgent = true
++				existing.stuckRescueCount++
++				existing.lastStuckPiece = t.pieceIndexOfRequestIndex(req)
++			} else {
++				if !stealQueuePermitted(string(p.needRequestUpdate), diff, p.lastUsefulChunkReceived, existing.lastUsefulChunkReceived) {
++					continue
++				}
++				if rem := t.stealRequestGraceRemaining(req, existing, urgent, now); rem > 0 {
++					recordRetry(rem)
++					continue
++				}
  			}
 -			// Don't steal a request the current holder has not had time to answer. The tests
 -			// above compare queue depths, which say nothing about whether the block is already
 -			// on the wire; see ClientConfig.StealRequestGrace.
 -			if !t.stealRequestGraceElapsed(req) {
-+			if rem := t.stealRequestGraceRemaining(req, existing, urgent, now); rem > 0 {
-+				recordRetry(rem)
- 				continue
- 			}
+-				continue
 +			torrent.Add("requests stolen", 1)
 +			if urgent {
 +				torrent.Add("requests stolen urgent", 1)
 +			} else {
 +				torrent.Add("requests stolen non-urgent", 1)
-+			}
+ 			}
  			t.cancelRequest(req)
  		}
 -		more = p.mustRequest(req)
@@ -2867,7 +2906,7 @@
  	}
  	newPeakRequests := maxRequests(current.Requests.GetCardinality() - originalRequestCount)
  	// log.Printf(
-@@ -486,21 +564,6 @@ func (p *PeerConn) applyRequestState(next desiredReque
+@@ -486,21 +574,6 @@ func (p *PeerConn) applyRequestState(next desiredReque
  	p.peakRequests = newPeakRequests
  }
  
@@ -3049,7 +3088,7 @@
  
 --- /dev/null
 +++ b/vendor/anacrolix-torrent/strata_hedge.go
-@@ -0,0 +1,462 @@
+@@ -0,0 +1,689 @@
 +package torrent
 +
 +import (
@@ -3086,6 +3125,11 @@
 +	return t.peerEjectCount.Load()
 +}
 +
++type hedgedRequest struct {
++	peer *PeerConn
++	when time.Time
++}
++
 +const (
 +	hedgeWatchdogInterval         = 250 * time.Millisecond
 +	hedgeUrgentHorizon            = 10 * time.Second
@@ -3097,6 +3141,14 @@
 +	hedgeNoBaselineCeiling        = 4 * time.Second
 +	hedgeMaxThresholdCeiling      = 6 * time.Second
 +	hedgeColdSwarmGracePeriod     = 15 * time.Second
++	hedgeSeekGracePeriod          = 15 * time.Second
++	hedgeSeekJumpPieces           = 4
++	hedgeWinMaxLatency            = hedgeMinThresholdFloor
++	stuckNowRequestAge            = 12 * time.Second
++	stuckRequestCheckInterval     = 1 * time.Second
++	maxStuckRescuesPerTick        = 4
++	deadPeerRequestAge            = 20 * time.Second
++	deadPeerStuckRescueLimit      = 2
 +	maxWarmupLatencySamples       = 50
 +	minWarmupLatencySamplesForP95 = 20
 +	peerEwmaSampleInterval        = 5 * time.Second
@@ -3107,8 +3159,217 @@
 +	peerEjectUselessAfter         = 10 * time.Second
 +	peerEjectGracePeriod          = 30 * time.Second
 +	peerEjectCooldown             = 60 * time.Second
-+	maxHedgesPerTick              = 2
++	maxHedgesPerTick              = 1
 +)
++
++func (t *Torrent) inHedgeGraceLocked(now time.Time) bool {
++	if !t.swarmStartedAt.IsZero() && now.Sub(t.swarmStartedAt) < hedgeColdSwarmGracePeriod {
++		return true
++	}
++	return !t.hedgeGraceUntil.IsZero() && now.Before(t.hedgeGraceUntil)
++}
++
++func (t *Torrent) onStreamSeekLocked(now time.Time) {
++	t.hedgeGraceUntil = now.Add(hedgeSeekGracePeriod)
++	t.chunkLatencyMu.Lock()
++	t.chunkLatencySamples = nil
++	t.chunkLatencyMu.Unlock()
++}
++
++func (t *Torrent) onHedgeWon(hedgedAt, now time.Time) {
++	if t.hedgeCircuitOpen.Load() || now.Sub(hedgedAt) >= hedgeWinMaxLatency {
++		return
++	}
++	windowStart := t.hedgeWindowStart.Load()
++	if windowStart <= 0 || hedgedAt.UnixNano() < windowStart {
++		return
++	}
++	for {
++		cur := t.hedgeWindowCount.Load()
++		if cur <= 0 {
++			return
++		}
++		if t.hedgeWindowCount.CompareAndSwap(cur, cur-1) {
++			return
++		}
++	}
++}
++
++func (t *Torrent) isLivePeerLocked(c *PeerConn, now time.Time) bool {
++	if c == nil || c.closed.IsSet() || c.peerChoking || c.lastUsefulChunkReceived.IsZero() {
++		return false
++	}
++	return now.Sub(c.lastUsefulChunkReceived) < stuckNowRequestAge || c.uncancelledRequests() == 0
++}
++
++func (t *Torrent) hasLivePeerForPieceLocked(pieceIdx pieceIndex, exclude *PeerConn, now time.Time) bool {
++	for c := range t.conns {
++		if c != exclude && t.isLivePeerLocked(c, now) && c.peerHasPiece(int(pieceIdx)) {
++			return true
++		}
++	}
++	return false
++}
++
++func (t *Torrent) isStuckNowRequestLocked(r RequestIndex, holder *PeerConn, now time.Time) bool {
++	if holder == nil || !t.haveInfo() {
++		return false
++	}
++	pieceIdx := t.pieceIndexOfRequestIndex(r)
++	if int(pieceIdx) < 0 || int(pieceIdx) >= len(t.pieces) || t.pieces[pieceIdx].priority != PiecePriorityNow {
++		return false
++	}
++	if t.activeParolePeerLocked(pieceIdx) != nil {
++		return false
++	}
++	rs, ok := t.requestState[r]
++	if !ok || now.Sub(rs.when) < stuckNowRequestAge {
++		return false
++	}
++	return holder.lastUsefulChunkReceived.IsZero() || now.Sub(holder.lastUsefulChunkReceived) >= stuckNowRequestAge
++}
++
++func (t *Torrent) rescueStuckNowRequests(now time.Time) {
++	if t.dataDownloadDisallowed.IsSet() || !t.haveInfo() || now.Sub(t.lastStuckCheckAt) < stuckRequestCheckInterval {
++		return
++	}
++	t.lastStuckCheckAt = now
++	var stuck []RequestIndex
++	for r, rs := range t.requestState {
++		if t.isStuckNowRequestLocked(r, rs.peer.Value(), now) {
++			stuck = append(stuck, r)
++		}
++	}
++	rescued := 0
++	for _, r := range stuck {
++		if rescued >= maxStuckRescuesPerTick {
++			return
++		}
++		rs, ok := t.requestState[r]
++		if !ok {
++			continue
++		}
++		holder := rs.peer.Value()
++		if !t.isStuckNowRequestLocked(r, holder, now) {
++			continue
++		}
++		pieceIdx := t.pieceIndexOfRequestIndex(r)
++		if t.pieceComplete(pieceIdx) || t.dirtyChunks.Contains(r) || t.hashingPiece(pieceIdx) ||
++			t.pieces[pieceIdx].check == pieceCheckMarking || t.pieceQueuedForHash(pieceIdx) {
++			continue
++		}
++		var candidate *PeerConn
++		for c := range t.conns {
++			if c == holder || !t.isLivePeerLocked(c, now) || !c.peerHasPiece(int(pieceIdx)) {
++				continue
++			}
++			if c.requestState.Requests.Contains(r) || c.requestState.Cancelled.Contains(r) || c.hasHedgedRequest(r) {
++				continue
++			}
++			inFlight := maxRequests(c.requestState.Requests.GetCardinality() + c.requestState.Cancelled.GetCardinality())
++			if inFlight >= c.nominalMaxRequests() {
++				continue
++			}
++			if candidate == nil || c.lastUsefulChunkReceived.After(candidate.lastUsefulChunkReceived) {
++				candidate = c
++			}
++		}
++		if candidate == nil {
++			continue
++		}
++		if !candidate.setInterested(true) {
++			continue
++		}
++		holder.stuckRescueCount++
++		holder.lastStuckPiece = pieceIdx
++		t.cancelRequest(r)
++		_, _ = candidate.request(r)
++		torrent.Add("requests stolen", 1)
++		torrent.Add("requests stolen urgent", 1)
++		rescued++
++	}
++}
++
++func (t *Torrent) maybeEjectDeadPeer(now time.Time) {
++	if t.dataDownloadDisallowed.IsSet() || !t.haveInfo() || len(t.conns) < 2 || now.Sub(t.lastDeadPeerCheckAt) < peerEjectCheckInterval {
++		return
++	}
++	t.lastDeadPeerCheckAt = now
++
++	var victim *PeerConn
++	var reason string
++	var oldestAge time.Duration
++	for r, rs := range t.requestState {
++		age := now.Sub(rs.when)
++		if age < deadPeerRequestAge {
++			continue
++		}
++		holder := rs.peer.Value()
++		if holder == nil || holder.closed.IsSet() || now.Sub(holder.completedHandshake) < deadPeerRequestAge {
++			continue
++		}
++		if !holder.lastUsefulChunkReceived.IsZero() && now.Sub(holder.lastUsefulChunkReceived) < deadPeerRequestAge {
++			continue
++		}
++		pieceIdx := t.pieceIndexOfRequestIndex(r)
++		if t.activeParolePeerLocked(pieceIdx) != nil {
++			continue
++		}
++		if !t.hasLivePeerForPieceLocked(pieceIdx, holder, now) {
++			continue
++		}
++		if t.peerIsSolePieceSource(holder) {
++			continue
++		}
++		if victim == nil || age > oldestAge {
++			victim = holder
++			oldestAge = age
++			reason = "open request >= 20s"
++		}
++	}
++	if victim == nil {
++		for c := range t.conns {
++			if c.closed.IsSet() || c.stuckRescueCount < deadPeerStuckRescueLimit || now.Sub(c.completedHandshake) < deadPeerRequestAge {
++				continue
++			}
++			if !c.lastUsefulChunkReceived.IsZero() && now.Sub(c.lastUsefulChunkReceived) < stuckNowRequestAge {
++				continue
++			}
++			if !t.hasLivePeerForPieceLocked(c.lastStuckPiece, c, now) {
++				continue
++			}
++			if t.peerIsSolePieceSource(c) {
++				continue
++			}
++			victim = c
++			reason = "repeated stuck rescues"
++			break
++		}
++	}
++	if victim == nil {
++		return
++	}
++	if t.churnCooldown == nil {
++		t.churnCooldown = make(map[string]churnCooldownEntry)
++	}
++	t.pruneChurnCooldownLocked(now)
++	t.churnCooldown[churnCooldownKey(victim.RemoteAddr)] = churnCooldownEntry{
++		until:   now.Add(peerEjectCooldown),
++		probed:  true,
++		strikes: 1,
++		lastLog: now,
++	}
++	t.peerEjectCount.Add(1)
++	uselessFor := "ever (no useful chunk received)"
++	if !victim.lastUsefulChunkReceived.IsZero() {
++		uselessFor = now.Sub(victim.lastUsefulChunkReceived).Round(time.Second).String()
++	}
++	t.logger.WithDefaultLevel(log.Warning).Printf(
++		"[PeerEject] hash=%s dropping dead peer %v (%s, stalled %s)",
++		t.canonicalShortInfohash().HexString(), victim.RemoteAddr, reason, uselessFor)
++	victim.drop()
++	t.openNewConns()
++}
 +
 +func hedgeThreshold(p95 time.Duration, ok bool) (time.Duration, string) {
 +	if ok {
@@ -3177,6 +3438,9 @@
 +		t.cl.lock()
 +		if t.closed.IsSet() || (!t.hasUrgentPiecesLocked() && len(t.parolePieces) == 0) {
 +			t.swarmStartedAt = time.Time{}
++			t.hedgeGraceUntil = time.Time{}
++			t.hasDeadlineFirstPiece = false
++			t.lastDeadlineFirstPiece = 0
 +			t.hedgeWatchdogRunning.Store(false)
 +			t.cl.unlock()
 +			return
@@ -3188,6 +3452,8 @@
 +		}
 +		now := time.Now()
 +		t.samplePeerEwma(now)
++		t.rescueStuckNowRequests(now)
++		t.maybeEjectDeadPeer(now)
 +		if t.IsSwarmBraking() {
 +			t.cl.unlock()
 +			continue
@@ -3197,8 +3463,8 @@
 +			t.cl.unlock()
 +			continue
 +		}
-+		isColdSwarm := !t.swarmStartedAt.IsZero() && now.Sub(t.swarmStartedAt) < hedgeColdSwarmGracePeriod
-+		t.checkAndFireHedges(isColdSwarm)
++		inGrace := t.inHedgeGraceLocked(now)
++		t.checkAndFireHedges(inGrace)
 +		t.cl.unlock()
 +	}
 +}
@@ -3315,9 +3581,9 @@
 +		return
 +	}
 +	if t.hedgedRequests == nil {
-+		t.hedgedRequests = make(map[RequestIndex]*PeerConn)
++		t.hedgedRequests = make(map[RequestIndex]hedgedRequest)
 +	}
-+	t.hedgedRequests[r] = candidate
++	t.hedgedRequests[r] = hedgedRequest{peer: candidate, when: time.Now()}
 +	if candidate.hedgedRequests == nil {
 +		candidate.hedgedRequests = make(map[RequestIndex]struct{})
 +	}
@@ -3652,7 +3918,7 @@
 +}
 --- /dev/null
 +++ b/vendor/anacrolix-torrent/strata_streaming.go
-@@ -0,0 +1,680 @@
+@@ -0,0 +1,687 @@
 +package torrent
 +
 +import (
@@ -3882,6 +4148,13 @@
 +	defer t.cl.unlock()
 +	if t.pieceDeadlines == nil {
 +		t.pieceDeadlines = make(map[int]int64, numPieces)
++	}
++	if !onlyEarlier && numPieces >= 2 {
++		if t.hasDeadlineFirstPiece && (firstPiece < t.lastDeadlineFirstPiece || firstPiece-t.lastDeadlineFirstPiece > hedgeSeekJumpPieces) {
++			t.onStreamSeekLocked(time.Now())
++		}
++		t.lastDeadlineFirstPiece = firstPiece
++		t.hasDeadlineFirstPiece = true
 +	}
 +	total := t.numPieces()
 +	var changedPieces []pieceIndex
@@ -4363,10 +4636,11 @@
  	"text/tabwriter"
  	"time"
  	"unique"
-@@ -97,6 +98,48 @@ type Torrent struct {
+@@ -96,6 +97,53 @@ type Torrent struct {
+ 	infoHashV2 g.Option[infohash_v2.T]
  
  	pieces []pieceState
- 
++
 +	// swarmStartedAt records when streaming deadlines or elevated piece priorities were first set,
 +	// used to calculate the swarm cold-start grace period.
 +	swarmStartedAt time.Time
@@ -4380,11 +4654,14 @@
 +	chunkLatencySamples map[int64]*latencyRing
 +
 +	// hedgedRequests tracks which in-flight RequestIndexes have already been hedged once
-+	hedgedRequests map[RequestIndex]*PeerConn
++	hedgedRequests map[RequestIndex]hedgedRequest
 +
 +	hedgeWatchdogRunning   atomic.Bool
 +	hedgeCircuitOpen       atomic.Bool
 +	hedgeCircuitResetTimer *time.Timer
++	hedgeGraceUntil        time.Time
++	hasDeadlineFirstPiece  bool
++	lastDeadlineFirstPiece int
 +	hedgeWindowStart       atomic.Int64
 +	hedgeWindowCount       atomic.Int64
 +	hedgeTriggerCount      atomic.Int64
@@ -4402,17 +4679,18 @@
 +
 +	lastPeerEwmaSampleAt time.Time
 +	lastPeerEjectCheckAt time.Time
++	lastStuckCheckAt     time.Time
++	lastDeadPeerCheckAt  time.Time
 +
 +	// pieceDeadlines holds the playout deadline per piece as Unix milliseconds (0 = none)
 +	pieceDeadlines map[int]int64
 +
 +	// parolePieces tracks pieces currently isolated to a single peer after repeated multi-dirtier hash failures.
 +	parolePieces map[pieceIndex]struct{}
-+
+ 
  	// The order pieces are requested if there's no stronger reason like availability or priority.
  	pieceRequestOrder []int
- 	// Values are the piece indices that changed.Ø
-@@ -456,6 +499,18 @@ func (t *Torrent) makePieces() {
+@@ -456,6 +504,18 @@ func (t *Torrent) makePieces() {
  	for i := range t.pieces {
  		beginFile = pieceFirstFileIndex(t.piece(i).torrentBeginOffset(), files, beginFile)
  		t.pieces[i].beginFile = int32(beginFile)
@@ -4431,7 +4709,7 @@
  	}
  }
  
-@@ -1227,6 +1282,10 @@ func (t *Torrent) close(wg *sync.WaitGroup) {
+@@ -1227,6 +1287,10 @@ func (t *Torrent) close(wg *sync.WaitGroup) {
  	t.deferUpdateRegularTrackerAnnouncing()
  	t.closedCtxCancel(errTorrentClosed)
  	t.getInfoCtxCancel(errTorrentClosed)
@@ -4442,7 +4720,7 @@
  	for _, f := range t.onClose {
  		f()
  	}
-@@ -1730,9 +1789,13 @@ func (t *Torrent) updatePiecePriority(piece pieceIndex
+@@ -1730,9 +1794,13 @@ func (t *Torrent) updatePiecePriority(piece pieceIndex
  }
  
  func (t *Torrent) updatePiecePriority(piece pieceIndex, reason updateRequestReason) {
@@ -4459,7 +4737,7 @@
  	}
  }
  
-@@ -1873,6 +1936,11 @@ func (t *Torrent) openNewConns() (initiated int) {
+@@ -1873,6 +1941,11 @@ func (t *Torrent) openNewConns() (initiated int) {
  		}
  		p := t.peers.PopMax()
  		numPeers--
@@ -4471,17 +4749,17 @@
  		if numPeers == t.cl.config.TorrentPeersLowWater {
  			t.deferUpdateRegularTrackerAnnouncing()
  		}
-@@ -1916,6 +1984,9 @@ func (t *Torrent) setCachedPieceCompletionFromStorage(
+@@ -1915,6 +1988,9 @@ func (t *Torrent) setCachedPieceCompletionFromStorage(
+ 	if uncached.Err != nil {
  		t.slogger().Error("error getting piece completion", "err", uncached.Err)
  		t.disallowDataDownloadLocked()
- 	}
++	}
 +	if t.initialPieceCheckDisabled && !uncached.Ok && uncached.Err == nil {
 +		uncached.Ok = true
-+	}
+ 	}
  	return t.setCachedPieceCompletion(piece, g.OptionFromTuple(uncached.Complete, uncached.Ok))
  }
- 
-@@ -2132,6 +2203,8 @@ func (t *Torrent) deletePeerConn(c *PeerConn) (ret boo
+@@ -2132,6 +2208,8 @@ func (t *Torrent) deletePeerConn(c *PeerConn) (ret boo
  	}
  	torrent.Add("deleted connections", 1)
  	c.deleteAllRequests("Torrent.deletePeerConn")
@@ -4490,17 +4768,17 @@
  	if len(t.conns) == 0 {
  		panicif.NotZero(len(t.requestState))
  	}
-@@ -2704,9 +2777,6 @@ func (t *Torrent) newConnsAllowed() bool {
+@@ -2706,9 +2784,6 @@ func (t *Torrent) newConnsAllowed() bool {
+ 	if t.closed.IsSet() {
  		return false
  	}
- 	if t.closed.IsSet() {
+-	if rl := t.cl.config.DownloadRateLimiter; rl != nil && rl.Tokens() <= 0 {
 -		return false
 -	}
--	if rl := t.cl.config.DownloadRateLimiter; rl != nil && rl.Tokens() <= 0 {
- 		return false
- 	}
  	if t.needData() {
-@@ -2808,6 +2878,8 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
+ 		return true
+ 	}
+@@ -2808,6 +2883,8 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
  	}()
  
  	if passed {
@@ -4509,7 +4787,7 @@
  		t.incrementPiecesDirtiedStats(p, (*ConnStats).incrementPiecesDirtiedGood)
  		t.clearPieceTouchers(piece)
  		// Piece.Storage reads piece state (notably the v2 hash, which Piece.setV2Hash can write
-@@ -2827,10 +2899,14 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
+@@ -2827,10 +2904,14 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
  		t.pendAllChunkSpecs(piece)
  		t.setPieceCompletion(piece, g.Some(true))
  	} else {
@@ -4524,7 +4802,7 @@
  
  			bannableTouchers := make([]*Peer, 0, len(s.dirtiers))
  			for c := range s.dirtiers {
-@@ -2858,6 +2934,9 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
+@@ -2858,6 +2939,9 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
  				c := bannableTouchers[0]
  				if len(bannableTouchers) != 1 {
  					t.logger.Levelf(log.Debug, "would have banned %v for touching piece %v after failed piece check", c.remoteIp(), piece)
@@ -4534,7 +4812,7 @@
  				} else {
  					// Turns out it's still useful to ban peers like this because if there's only a
  					// single peer for a piece, and we never progress that piece to completion, we
-@@ -2868,11 +2947,20 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
+@@ -2868,11 +2952,20 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
  						"piece", piece,
  						"peer", c)
  					c.providedBadData()
@@ -4556,7 +4834,7 @@
  		// This pattern is copied from MarkComplete above. Note the pattern.
  		storagePiece := p.Storage()
  		t.cl.unlock()
-@@ -2885,6 +2973,9 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
+@@ -2885,6 +2978,9 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
  		if t.closed.IsSet() {
  			return
  		}
@@ -4566,7 +4844,7 @@
  		t.onIncompletePiece(piece)
  		// Set it directly without querying storage again. It makes no difference if the lock is
  		// held since it can be clobbered right after again anyway. This comes after inCompletePiece
-@@ -3050,7 +3141,13 @@ func (t *Torrent) finishHash(index pieceIndex) {
+@@ -3050,7 +3146,13 @@ func (t *Torrent) finishHash(index pieceIndex) {
  		if len(failedPeers) > 0 {
  			for peer := range failedPeers {
  				t.cl.banPeerIP(peer.AsSlice())
@@ -4581,7 +4859,7 @@
  			}
  			t.dropBannedPeers()
  		}
-@@ -3403,7 +3500,8 @@ func (t *Torrent) addWebSeed(url string, opts ...AddWe
+@@ -3403,7 +3505,8 @@ func (t *Torrent) addWebSeed(url string, opts ...AddWe
  	ws.client.ResponseBodyWrapper = func(r io.Reader, interrupt func()) io.Reader {
  		// Make sure to rate limit *after* idle timing.
  		r = newIdleTimeoutReader(r, 30*time.Second, interrupt)
@@ -4591,7 +4869,7 @@
  	}
  	g.MakeMapWithCap(&ws.activeRequests, ws.client.MaxRequests)
  	ws.locker = t.cl.locker()
-@@ -4068,3 +4166,4 @@ func (t *Torrent) progressUnitFloat() float64 {
+@@ -4068,3 +4171,4 @@ func (t *Torrent) progressUnitFloat() float64 {
  	}
  	return 1 - float64(t.bytesMissingLocked())/float64(t.info.TotalLength())
  }

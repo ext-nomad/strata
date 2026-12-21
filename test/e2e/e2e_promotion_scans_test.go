@@ -13,7 +13,9 @@ import (
 
 func TestE2E_Promotion_ProbesVsSteadyPlayer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		media := e2e.NewMedia("promo_probe", 64*1024*1024, 1024*1024)
+		// Size must exceed WarmMaxLeadBytes (64 MB) and steady leadLimit (88 MB) so the pump
+		// stays active rather than reaching EOF during organic promotion.
+		media := e2e.NewMedia("promo_probe", 128*1024*1024, 1024*1024)
 		env := e2e.NewEnv(t, e2e.Config{TotalMemoryMB: 256})
 		defer env.Close()
 
