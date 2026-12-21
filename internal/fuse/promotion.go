@@ -100,7 +100,7 @@ func (h *FileHandle) isRangeCached(off, readLen int64) bool {
 	return false
 }
 
-func (h *FileHandle) recordReadAndPromote(off, readLen int64, isTail bool) {
+func (h *FileHandle) recordReadAndPromote(off, readLen int64, isPathTail, isSteadyTail bool) {
 	tpCfg := policy.DefaultTailProbeConfig
 	var (
 		isConfirmed      bool
@@ -119,7 +119,7 @@ func (h *FileHandle) recordReadAndPromote(off, readLen int64, isTail bool) {
 		if h.fsys.cfg.SessionManager != nil {
 			tpCfg = h.fsys.cfg.SessionManager.TailProbeConfig()
 		}
-		if !isTail && h.SessionTier() < policy.TierConfirmed {
+		if !isPathTail && h.SessionTier() < policy.TierConfirmed {
 			isConfirmed = h.isConfirmedPlayback()
 			if h.fsys.cfg.SessionManager != nil {
 				pathTier = h.fsys.cfg.SessionManager.SessionTier(h.Path)
@@ -150,15 +150,40 @@ func (h *FileHandle) recordReadAndPromote(off, readLen int64, isTail bool) {
 
 	h.promoMu.Lock()
 	prevOff := atomic.LoadInt64(&h.LastOff)
-	if !isTail {
+	effectiveTail := isSteadyTail
+	if !isPathTail {
 		h.tailSeqStart = 0
 		h.tailSeqEnd = 0
 		h.tailPlaying.Store(false)
 		atomic.StoreInt64(&h.LastOff, off)
 	} else if !h.isPlayer.Load() {
-		h.tailPlaying.Store(false)
+		if isSteadyTail {
+			h.tailPlaying.Store(false)
+			effectiveTail = true
+		} else {
+			if h.tailSeqEnd > 0 && off >= h.tailSeqEnd-64<<10 && off <= h.tailSeqEnd+512<<10 {
+				if off+readLen > h.tailSeqEnd {
+					h.tailSeqEnd = off + readLen
+				}
+			} else {
+				h.tailSeqStart = off
+				h.tailSeqEnd = off + readLen
+			}
+			if h.tailSeqEnd-h.tailSeqStart >= policy.TailPlaybackConfirmBytes {
+				h.tailPlaying.Store(true)
+				atomic.StoreInt64(&h.LastOff, off)
+				effectiveTail = false
+			} else {
+				h.tailPlaying.Store(false)
+				effectiveTail = true
+			}
+		}
 	} else {
-		if isPlayerTailAdvance(prevOff, off, h.Size, tailZone) ||
+		zoneForAdvance := tailZone
+		if !isSteadyTail {
+			zoneForAdvance = tpCfg.StartupZone(h.Size)
+		}
+		if isPlayerTailAdvance(prevOff, off, h.Size, zoneForAdvance) ||
 			(h.tailPlaying.Load() && prevOff > 0 && off >= prevOff-64<<10 && off <= prevOff+4<<20) {
 			h.tailPlaying.Store(true)
 			h.tailSeqStart = off
@@ -177,10 +202,11 @@ func (h *FileHandle) recordReadAndPromote(off, readLen int64, isTail bool) {
 			h.tailSeqEnd = off + readLen
 			h.tailPlaying.Store(false)
 		}
+		effectiveTail = !h.tailPlaying.Load()
 	}
 	h.lastActivityNano.Store(nowNano)
 
-	promoted, targetTier, becamePlayer, logOff := h.updatePlayerRoleLocked(prevOff, off, readLen, isTail, nowNano, promoSnapshot{
+	promoted, targetTier, becamePlayer, logOff := h.updatePlayerRoleLocked(prevOff, off, readLen, effectiveTail, nowNano, promoSnapshot{
 		isConfirmed:      isConfirmed,
 		pathTier:         pathTier,
 		hasPlayer:        hasPlayer,

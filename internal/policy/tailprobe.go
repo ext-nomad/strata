@@ -85,14 +85,69 @@ func (c TailProbeConfig) IsTailProbe(off, size int64) bool {
 	return off >= size-zone
 }
 
+// StartupZone returns the extended tail probe zone used before playback is
+// established for a path: Pct% of the file clamped to [MinMB, MaxMB] and
+// capped at 25% of smaller files (with a 1 MB floor) and the file size.
+func (c TailProbeConfig) StartupZone(size int64) int64 {
+	if size <= 0 {
+		return 0
+	}
+	c = c.Normalized()
+	zone := size * int64(c.Pct) / 100
+	minB := int64(c.MinMB) * 1024 * 1024
+	maxB := int64(c.MaxMB) * 1024 * 1024
+	if zone < minB {
+		zone = minB
+	}
+	if zone > maxB {
+		zone = maxB
+	}
+	maxCap := size * 25 / 100
+	const oneMB = 1024 * 1024
+	if maxCap < oneMB {
+		maxCap = oneMB
+	}
+	if zone > maxCap {
+		zone = maxCap
+	}
+	if zone > size {
+		zone = size
+	}
+	return zone
+}
+
+// IsStartupTailProbe reports whether a read at off falls inside the extended
+// startup tail probe zone.
+func (c TailProbeConfig) IsStartupTailProbe(off, size int64) bool {
+	if size <= 0 {
+		return false
+	}
+	zone := c.StartupZone(size)
+	if zone <= 0 {
+		return false
+	}
+	return off >= size-zone
+}
+
 // TailProbeZone returns the size of the tail metadata probe zone using DefaultTailProbeConfig.
 func TailProbeZone(size int64) int64 {
 	return DefaultTailProbeConfig.Zone(size)
 }
 
+// StartupTailProbeZone returns the extended startup tail probe zone using DefaultTailProbeConfig.
+func StartupTailProbeZone(size int64) int64 {
+	return DefaultTailProbeConfig.StartupZone(size)
+}
+
 // IsTailProbe reports whether a read at off falls inside the default tail metadata probe zone.
 func IsTailProbe(off, size int64) bool {
 	return DefaultTailProbeConfig.IsTailProbe(off, size)
+}
+
+// IsStartupTailProbe reports whether a read at off falls inside the default
+// extended startup tail probe zone.
+func IsStartupTailProbe(off, size int64) bool {
+	return DefaultTailProbeConfig.IsStartupTailProbe(off, size)
 }
 
 // ShouldServeTailFromSSD reports whether a read at off can be served from the tail warmup file.

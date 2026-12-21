@@ -1,14 +1,17 @@
 package telemetry_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"strata/internal/telemetry"
+	"strata/pkg/logging"
 )
 
 type fakeSwarmObserver struct {
@@ -358,4 +361,41 @@ func TestNilSafety(t *testing.T) {
 	rp.Stats()
 	rp.Snapshot()
 	_ = rp.MetricsJSON("1.0.0", 10)
+}
+
+func TestTTFFRegister_PreservesInitialWarmupFlagsAfterFirstRead(t *testing.T) {
+	t.Run("PreservedAfterFirstData", func(t *testing.T) {
+		var buf bytes.Buffer
+		tr := telemetry.NewTTFFTracker(telemetry.Options{
+			Logger: logging.New("TTFF", &buf),
+		})
+		const path = "/movie/cold_reopen.mkv"
+		tr.Register(path, 100<<20, "hash_cold", false, false)
+		tr.RecordRead(path, telemetry.SrcFetchBlock, 50*time.Millisecond, 2<<20, 0)
+		// Re-opening after warmup started must not flip head/tail flags from 0 to 1.
+		tr.Register(path, 100<<20, "hash_cold", true, true)
+		tr.CloseSession(path)
+
+		line := buf.String()
+		if !strings.Contains(line, "[TTFF") || !strings.Contains(line, "path="+path+" head=0 tail=0") {
+			t.Fatalf("expected TTFF line with head=0 tail=0, got: %q", line)
+		}
+	})
+
+	t.Run("UpdatedBeforeFirstData", func(t *testing.T) {
+		var buf bytes.Buffer
+		tr := telemetry.NewTTFFTracker(telemetry.Options{
+			Logger: logging.New("TTFF", &buf),
+		})
+		const path = "/movie/warm_before_read.mkv"
+		tr.Register(path, 100<<20, "hash_warm", false, false)
+		tr.Register(path, 100<<20, "hash_warm", true, false)
+		tr.RecordRead(path, telemetry.SrcWarmupHead, 2*time.Millisecond, 2<<20, 0)
+		tr.CloseSession(path)
+
+		line := buf.String()
+		if !strings.Contains(line, "[TTFF") || !strings.Contains(line, "path="+path+" head=1 tail=0") {
+			t.Fatalf("expected TTFF line with head=1 tail=0, got: %q", line)
+		}
+	})
 }

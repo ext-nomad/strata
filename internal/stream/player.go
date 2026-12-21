@@ -159,6 +159,48 @@ func (m *Manager) SessionTier(path string) policy.SessionTier {
 	return policy.TierProbe
 }
 
+// HasEstablishedPlayback reports whether path has an active or remembered player
+// positioned past PlayerMinOffset or confirmed in tail playback.
+func (m *Manager) HasEstablishedPlayback(path string) bool {
+	if m == nil {
+		return false
+	}
+	sources := m.playerSourcesSnapshot()
+	now := time.Now()
+	for _, src := range sources {
+		if src == nil || src.StreamPath() != path || !src.IsPlayer() {
+			continue
+		}
+		if now.Sub(src.LastActivity()) > PlayerWatchWindow {
+			continue
+		}
+		if tp, ok := src.(tailPlaybackReporter); ok && tp.IsTailPlayback() {
+			return true
+		}
+		if src.PlayerOffset() >= policy.PlayerMinOffset {
+			return true
+		}
+	}
+	m.mu.RLock()
+	ps := m.state.paths[path]
+	established := ps != nil && ps.playerPosition >= policy.PlayerMinOffset && (ps.pump != nil || ps.grace != nil)
+	m.mu.RUnlock()
+	return established
+}
+
+// IsPathTailProbe reports whether a read at off falls inside the active tail probe zone
+// for path: the extended startup zone before playback is established, or the steady
+// zone once playback is established.
+func (m *Manager) IsPathTailProbe(path string, off, size int64) bool {
+	if m == nil {
+		return policy.IsTailProbe(off, size)
+	}
+	if m.HasEstablishedPlayback(path) {
+		return m.IsTailProbe(off, size)
+	}
+	return m.IsStartupTailProbe(off, size)
+}
+
 // IsTailPlayback reports whether any live player source for path is in confirmed tail playback.
 func (m *Manager) IsTailPlayback(path string) bool {
 	if m == nil {

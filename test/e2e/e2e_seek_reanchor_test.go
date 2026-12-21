@@ -690,3 +690,94 @@ func TestE2E_Seek_TailPlaybackConfirmed(t *testing.T) {
 		})
 	})
 }
+
+func TestE2E_Seek_ColdStartExtendedTailProbeAndTTFFColdFlag(t *testing.T) {
+	warmupDir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		// For 384 MiB: steady Zone is 32 MiB ([352 MiB, 384 MiB)),
+		// startup Zone is 64 MiB ([320 MiB, 384 MiB)).
+		const (
+			fileSize = int64(384 * 1024 * 1024)
+			pieceLen = int64(2 * 1024 * 1024)
+			probeOff = int64(336 * 1024 * 1024)
+		)
+		media := e2e.NewMedia("cold_ext_tail_probe", fileSize, pieceLen)
+		env := e2e.NewEnv(t, e2e.Config{
+			TotalMemoryMB: 256,
+			WarmupDir:     warmupDir,
+		})
+		defer env.Close()
+
+		env.Swarm().SpawnPeer(e2e.PeerOptions{
+			Media:                 []*e2e.Media{media},
+			UploadRateBytesPerSec: 8 * 1024 * 1024,
+		})
+		env.RegisterMedia(media)
+
+		ctx := context.Background()
+		h1 := mustOpen(t, ctx, env, media)
+		defer h1.Close()
+
+		sendPlay(t, env, h1.Path())
+
+		// Initial header reads (< 2 MiB) promote h1 under active webhook without establishing playback offset.
+		mustReadSeq(t, ctx, h1, media, 0, 512*1024, 128*1024, 0)
+
+		// Isolated 64 KiB tail probe 48 MiB from EOF (outside steady 32 MiB zone, inside 64 MiB startup zone)
+		// must not yank the pump forward to 336 MiB.
+		mustRead(t, ctx, h1, media, probeOff, 64*1024)
+		mustReadSeq(t, ctx, h1, media, 512*1024, 4*1024*1024, 512*1024, 0)
+		time.Sleep(200 * time.Millisecond)
+
+		snapAfterProbe := env.Snapshot(media.Hash)
+		if snapAfterProbe.ReanchorForward != 0 {
+			t.Fatalf("extended startup tail probe triggered ReanchorForward=%d, want 0", snapAfterProbe.ReanchorForward)
+		}
+		if snapAfterProbe.PumpOffset >= 192*1024*1024 {
+			t.Fatalf("extended startup tail probe moved pump to %dMB, want < 192MB", snapAfterProbe.PumpOffset>>20)
+		}
+
+		// Wait until WarmStore writes >= 2 MiB of head so a reopened handle observes headReady=true.
+		waitUntil(t, 10*time.Second, 100*time.Millisecond, func() bool {
+			entries, err := os.ReadDir(warmupDir)
+			if err != nil {
+				return false
+			}
+			for _, e := range entries {
+				if strings.HasSuffix(e.Name(), ".warmup") {
+					if info, err := e.Info(); err == nil && info.Size() >= 2*1024*1024 {
+						return true
+					}
+				}
+			}
+			return false
+		}, func() string {
+			return fmt.Sprintf("expected .warmup file >= 2MB in %s", warmupDir)
+		})
+
+		h2 := mustOpen(t, ctx, env, media)
+		if err := h2.Close(); err != nil {
+			t.Fatalf("h2.Close failed: %v", err)
+		}
+
+		// Once playback is established (>= 2 MiB read at head), a genuine user seek to 336 MiB
+		// must re-anchor the pump forward immediately.
+		mustRead(t, ctx, h1, media, probeOff, 256*1024)
+		waitUntil(t, 5*time.Second, 50*time.Millisecond, func() bool {
+			return env.Snapshot(media.Hash).PumpOffset >= probeOff
+		}, func() string {
+			return fmt.Sprintf("expected PumpOffset >= %dMB after established seek, got %dMB",
+				probeOff>>20, env.Snapshot(media.Hash).PumpOffset>>20)
+		})
+
+		path := h1.Path()
+		stopAndWaitZeroLeak(t, env, media.Hash, h1)
+		env.CloseTTFFSession(path)
+
+		logs := env.Logs()
+		want := fmt.Sprintf("path=%s head=0 ", path)
+		if !strings.Contains(logs, "[TTFF") || !strings.Contains(logs, want) {
+			t.Fatalf("expected cold-start TTFF line containing %q in logs:\n%s", want, logs)
+		}
+	})
+}

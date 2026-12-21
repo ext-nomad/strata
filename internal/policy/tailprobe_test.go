@@ -28,6 +28,52 @@ func TestTailProbeZone_Clamps(t *testing.T) {
 	}
 }
 
+func TestStartupTailProbeZone_AndIsStartupTailProbe(t *testing.T) {
+	const mib = int64(1024 * 1024)
+	const gib = int64(1024 * mib)
+
+	cases := []struct {
+		name string
+		size int64
+		want int64
+	}{
+		{"40GiB", 40 * gib, 2 * gib},
+		{"11GiB", 11 * gib, (11 * gib) * 5 / 100},
+		{"4GiB", 4 * gib, (4 * gib) * 5 / 100},
+		{"500MiB", 500 * mib, 64 * mib},
+		{"384MiB", 384 * mib, 64 * mib},
+		{"100MiB", 100 * mib, 25 * mib},
+		{"tiny", 1024, 1024},
+		{"zero", 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := StartupTailProbeZone(tc.size); got != tc.want {
+				t.Fatalf("StartupTailProbeZone(%d) = %d, want %d", tc.size, got, tc.want)
+			}
+		})
+	}
+
+	// An offset 50 MiB before EOF of an 11 GiB file is outside the 32 MiB steady zone
+	// but inside the extended 5% startup zone.
+	size11G := 11 * gib
+	off := size11G - 50*mib
+	if IsTailProbe(off, size11G) {
+		t.Fatalf("expected 50MiB from EOF to be outside steady 32MiB tail zone")
+	}
+	if !IsStartupTailProbe(off, size11G) {
+		t.Fatalf("expected 50MiB from EOF to be inside extended startup tail zone")
+	}
+	if IsStartupTailProbe(size11G-StartupTailProbeZone(size11G)-1, size11G) {
+		t.Fatalf("expected offset before startup zone boundary to be outside")
+	}
+
+	custom := TailProbeConfig{Pct: 1, MinMB: 1, MaxMB: 1}
+	if got := custom.StartupZone(4 * gib); got != mib {
+		t.Fatalf("custom StartupZone(4GiB) = %d, want %d", got, mib)
+	}
+}
+
 func TestIsTailProbe(t *testing.T) {
 	size := int64(40 * 1024 * 1024 * 1024)
 	zone := TailProbeZone(size)

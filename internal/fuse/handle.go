@@ -493,11 +493,15 @@ func (h *FileHandle) readInner(ctx context.Context, dest []byte, off int64) (fus
 	}
 
 	// 2. Record position before read and evaluate player role once per FUSE Read()
-	isTail := policy.IsTailProbe(off, h.Size)
+	isSteadyTail := policy.IsTailProbe(off, h.Size)
+	isPathTail := isSteadyTail
 	if h.fsys.cfg.SessionManager != nil {
-		isTail = h.fsys.cfg.SessionManager.IsTailProbe(off, h.Size)
+		isSteadyTail = h.fsys.cfg.SessionManager.IsTailProbe(off, h.Size)
+		isPathTail = h.fsys.cfg.SessionManager.IsPathTailProbe(h.Path, off, h.Size)
+	} else if atomic.LoadInt64(&h.LastOff) < policy.PlayerMinOffset && !h.tailPlaying.Load() {
+		isPathTail = policy.IsStartupTailProbe(off, h.Size)
 	}
-	h.recordReadAndPromote(off, int64(len(dest)), isTail)
+	h.recordReadAndPromote(off, int64(len(dest)), isPathTail, isSteadyTail)
 
 	// 3. Delegate to StreamSession
 	n, src, errno, cause := h.readFromSession(ctx, dest, off)

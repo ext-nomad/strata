@@ -892,9 +892,16 @@ func (s *FileSession) ReadAtWithSource(fuseCtx context.Context, dest []byte, off
 
 	isTail := false
 	if s.mgr != nil {
-		isTail = s.mgr.IsTailProbe(off, s.cfg.Size)
+		isTail = s.mgr.IsPathTailProbe(s.cfg.Path, off, s.cfg.Size)
 	} else {
-		isTail = policy.IsTailProbe(off, s.cfg.Size)
+		s.tailMu.Lock()
+		established := s.lastPlayerOff >= policy.PlayerMinOffset || s.inTailPlayback
+		s.tailMu.Unlock()
+		if established {
+			isTail = policy.IsTailProbe(off, s.cfg.Size)
+		} else {
+			isTail = policy.IsStartupTailProbe(off, s.cfg.Size)
+		}
 	}
 	mgrTailPlayback := s.mgr != nil && s.mgr.IsTailPlayback(s.cfg.Path)
 	isTailProbe := s.classifyTailProbe(off, target, isPlayerRead, isTail, mgrTailPlayback)

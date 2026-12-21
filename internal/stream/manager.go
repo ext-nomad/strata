@@ -385,9 +385,19 @@ func (m *Manager) TailProbeZone(size int64) int64 {
 	return m.tailProbe.Load().Zone(size)
 }
 
+// StartupTailProbeZone returns the extended startup tail probe zone of a file of the given size.
+func (m *Manager) StartupTailProbeZone(size int64) int64 {
+	return m.tailProbe.Load().StartupZone(size)
+}
+
 // IsTailProbe reports whether a read at off falls inside the tail metadata probe zone.
 func (m *Manager) IsTailProbe(off, size int64) bool {
 	return m.tailProbe.Load().IsTailProbe(off, size)
+}
+
+// IsStartupTailProbe reports whether a read at off falls inside the extended startup tail probe zone.
+func (m *Manager) IsStartupTailProbe(off, size int64) bool {
+	return m.tailProbe.Load().IsStartupTailProbe(off, size)
 }
 
 // SetConcurrency updates the max active pump concurrency.

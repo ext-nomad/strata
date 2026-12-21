@@ -389,10 +389,10 @@ func (t *TTFFTracker) Register(path string, size int64, hash string, headReady, 
 		if s.firstDataAt.Load() == 0 {
 			s.openedAt.Store(nowN)
 			s.lastOff.Store(-1)
+			s.warmupHeadReady.Store(headReady)
+			s.warmupTailReady.Store(tailReady)
 		}
 		s.lastReadAt.Store(nowN)
-		s.warmupHeadReady.Store(headReady)
-		s.warmupTailReady.Store(tailReady)
 	}
 }
 
