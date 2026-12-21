@@ -118,10 +118,14 @@ func (s *Store) UpdateConfig(base, budget int64) {
 	s.updateRewindMargin()
 }
 
-// ReadAt attempts to serve a read from RAM first, falling back to WarmStore SSD if eligible.
+// ReadAt attempts to serve a read from RAM first, falling back to WarmStore SSD
+// and stitching reads across WarmStore/RAM boundaries if eligible.
 func (s *Store) ReadAt(path, hash string, fileID int, dest []byte, off, fileLen int64, usesWarmup bool) (int, Source, error) {
 	if len(dest) == 0 {
 		return 0, SourceNone, nil
+	}
+	if off < 0 {
+		return 0, SourceNone, ErrCacheMiss
 	}
 
 	// Level 1: RAM (strictly all-or-nothing)
@@ -132,30 +136,59 @@ func (s *Store) ReadAt(path, hash string, fileID int, dest []byte, off, fileLen 
 		}
 	}
 
-	// Level 2: WarmStore
+	// Level 2: WarmStore (including Head->RAM and RAM->Tail boundary stitching)
 	if usesWarmup && s != nil && s.warm != nil && hash != "" {
-		// Head check
+		reqEnd := off + int64(len(dest))
+
+		// Head check and Head -> RAM seam
 		if off < s.warm.HeadSize() {
 			cov := s.warm.GetAvailableRange(hash, fileID)
 			if off < cov {
-				n, err := s.warm.ReadAt(hash, fileID, dest, off)
-				if n == len(dest) {
-					return n, SourceWarmupHead, nil
-				}
-				if err != nil && !errors.Is(err, io.EOF) {
-					return n, SourceWarmupHead, err
+				if reqEnd <= cov {
+					n, err := s.warm.ReadAt(hash, fileID, dest, off)
+					if n == len(dest) {
+						return n, SourceWarmupHead, nil
+					}
+					if err != nil && !errors.Is(err, io.EOF) {
+						return n, SourceWarmupHead, err
+					}
+				} else if s.ram != nil {
+					headLen := int(cov - off)
+					if s.ram.CopyTo(path, cov, reqEnd-1, dest[headLen:]) == len(dest)-headLen {
+						nHead, err := s.warm.ReadAt(hash, fileID, dest[:headLen], off)
+						if nHead == headLen {
+							return len(dest), SourceWarmupHead, nil
+						}
+						if err != nil && !errors.Is(err, io.EOF) {
+							return 0, SourceWarmupHead, err
+						}
+					}
 				}
 			}
 		}
 
-		// Tail check
-		if fileLen > s.warm.TailSize() && policy.ShouldServeTailFromSSD(off, fileLen, s.warm.TailSize()) {
-			n, err := s.warm.ReadTail(hash, fileID, dest, off, fileLen)
-			if n == len(dest) {
-				return n, SourceWarmupTail, nil
-			}
-			if err != nil && !errors.Is(err, io.EOF) {
-				return n, SourceWarmupTail, err
+		// Tail check and RAM -> Tail seam
+		if tailSize := s.warm.TailSize(); tailSize > 0 && fileLen > tailSize {
+			tailStart := fileLen - tailSize
+			if policy.ShouldServeTailFromSSD(off, fileLen, tailSize) {
+				n, err := s.warm.ReadTail(hash, fileID, dest, off, fileLen)
+				if n == len(dest) {
+					return n, SourceWarmupTail, nil
+				}
+				if err != nil && !errors.Is(err, io.EOF) {
+					return n, SourceWarmupTail, err
+				}
+			} else if s.ram != nil && off < tailStart && reqEnd > tailStart && reqEnd <= fileLen {
+				ramLen := int(tailStart - off)
+				if s.ram.CopyTo(path, off, tailStart-1, dest[:ramLen]) == ramLen {
+					nTail, err := s.warm.ReadTail(hash, fileID, dest[ramLen:], tailStart, fileLen)
+					if nTail == len(dest)-ramLen {
+						return len(dest), SourceWarmupTail, nil
+					}
+					if err != nil && !errors.Is(err, io.EOF) {
+						return 0, SourceWarmupTail, err
+					}
+				}
 			}
 		}
 	}

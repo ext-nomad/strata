@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -289,5 +290,101 @@ func TestE2E_Cache_AbandonedPartialPieceRecovery(t *testing.T) {
 			t.Fatalf("handle.Close failed: %v", err)
 		}
 		waitForZeroLeak(t, env, media.Hash)
+	})
+}
+
+func TestE2E_Cache_WarmStoreHeadToRAMSeamNoBackwardReanchor(t *testing.T) {
+	warmupDir := t.TempDir()
+	media := e2e.NewMedia("warm_head_ram_seam", 192*1024*1024, 2*1024*1024)
+
+	// Phase 1: Populate the full 64 MiB SSD warmup head and shut down cleanly.
+	synctest.Test(t, func(t *testing.T) {
+		env1 := e2e.NewEnv(t, e2e.Config{
+			TotalMemoryMB: 256,
+			WarmupDir:     warmupDir,
+		})
+		defer env1.Close()
+
+		env1.Swarm().SpawnPeer(e2e.PeerOptions{Media: []*e2e.Media{media}})
+		env1.RegisterMedia(media)
+
+		ctx := context.Background()
+		h := mustOpen(t, ctx, env1, media)
+		sendPlay(t, env1, h.Path())
+
+		mustReadSeq(t, ctx, h, media, 0, 72*1024*1024, 2*1024*1024, 0)
+		stopAndWaitZeroLeak(t, env1, media.Hash, h)
+
+		entries, err := os.ReadDir(warmupDir)
+		if err != nil {
+			t.Fatalf("ReadDir warmupDir failed: %v", err)
+		}
+		var warmReady bool
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".warmup") {
+				if info, err := e.Info(); err == nil && info.Size() == 64*1024*1024 {
+					warmReady = true
+				}
+			}
+		}
+		if !warmReady {
+			t.Fatalf("expected 64MB .warmup file in %s", warmupDir)
+		}
+	})
+
+	// Phase 2: Fresh env with cold L1 RAM and warm 64 MiB SSD head; verify reads crossing 64 MiB stitch without re-anchor.
+	synctest.Test(t, func(t *testing.T) {
+		env2 := e2e.NewEnv(t, e2e.Config{
+			TotalMemoryMB: 256,
+			WarmupDir:     warmupDir,
+		})
+		defer env2.Close()
+
+		seeder := env2.Swarm().SpawnPeer(e2e.PeerOptions{
+			Media:                 []*e2e.Media{media},
+			UploadRateBytesPerSec: 8 * 1024 * 1024,
+		})
+		env2.RegisterMedia(media)
+
+		ctx := context.Background()
+		h2 := mustOpen(t, ctx, env2, media)
+		defer h2.Close()
+
+		sendPlay(t, env2, h2.Path())
+		mustRead(t, ctx, h2, media, 0, 256*1024)
+
+		waitUntil(t, 40*time.Second, 100*time.Millisecond, func() bool {
+			snap := env2.Snapshot(media.Hash)
+			return snap.ActivePumps == 1 && snap.PumpOffset >= 96*1024*1024
+		}, func() string {
+			snap := env2.Snapshot(media.Hash)
+			return fmt.Sprintf("expected pump >= 96MB after SSD head skip, got ActivePumps=%d PumpOffset=%dMB",
+				snap.ActivePumps, snap.PumpOffset>>20)
+		})
+
+		snapBefore := env2.Snapshot(media.Hash)
+		piece31ReqsBefore := seeder.PieceRequestCount(31) // covers [62 MiB, 64 MiB)
+
+		// Read across the 64 MiB WarmStore/RAM boundary.
+		mustRead(t, ctx, h2, media, 64*1024*1024-4096, 8192)
+		mustRead(t, ctx, h2, media, 64*1024*1024-64*1024, 128*1024)
+
+		snapAfter := env2.Snapshot(media.Hash)
+		piece31ReqsAfter := seeder.PieceRequestCount(31)
+
+		if piece31ReqsAfter != piece31ReqsBefore {
+			t.Fatalf("expected 0 network re-fetches for piece 31 across 64MB seam, got %d -> %d",
+				piece31ReqsBefore, piece31ReqsAfter)
+		}
+		if snapAfter.ReanchorBackward != snapBefore.ReanchorBackward {
+			t.Fatalf("unexpected backward re-anchor across 64MB seam: before=%d after=%d",
+				snapBefore.ReanchorBackward, snapAfter.ReanchorBackward)
+		}
+		if snapAfter.PumpOffset < snapBefore.PumpOffset {
+			t.Fatalf("pump rolled back across 64MB seam: before=%dMB after=%dMB",
+				snapBefore.PumpOffset>>20, snapAfter.PumpOffset>>20)
+		}
+
+		stopAndWaitZeroLeak(t, env2, media.Hash, h2)
 	})
 }

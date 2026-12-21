@@ -2,6 +2,7 @@ package cache
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -748,5 +749,110 @@ func TestWarmStore_HeadWriteSkipsAlreadyCoveredPrefix(t *testing.T) {
 
 	if avail := w.GetAvailableRange("hprefix", 0); avail != 1500 {
 		t.Fatalf("expected GetAvailableRange == 1500, got %d", avail)
+	}
+}
+
+func TestStore_ReadAt_SeamStitching(t *testing.T) {
+	const (
+		fileLen    = int64(4 * 1024 * 1024)
+		headSize   = int64(2 * 1024 * 1024)
+		tailSize   = int64(1 * 1024 * 1024)
+		partialCov = int64(1536 * 1024)
+		tailStart  = fileLen - tailSize
+		ramBase    = int64(512 * 1024)
+		ramBudget  = int64(8 * 1024 * 1024)
+		path       = "/movies/seam_test.mkv"
+		hash       = "seamhash"
+		fileID     = 0
+	)
+
+	payload := make([]byte, fileLen)
+	for i := range payload {
+		payload[i] = byte((i*19 + 5) % 251)
+	}
+
+	warm := NewWarmStore(WarmOptions{
+		Dir:        t.TempDir(),
+		HeadSize:   headSize,
+		TailSize:   tailSize,
+		QuotaBytes: 32 * 1024 * 1024,
+	})
+	defer warm.Close()
+
+	ram := NewRAM(ramBase, ramBudget, nil)
+	store := NewStore(ram, warm)
+	defer store.Close()
+
+	// Case 1: partial head (cov=1536 KiB) -> RAM [1536 KiB, 2048 KiB).
+	warm.processWrite(hash, fileID, payload[:partialCov], 0)
+	ram.Put(path, partialCov, headSize-1, payload[partialCov:headSize])
+
+	dest1 := make([]byte, 8192)
+	off1 := partialCov - 4096
+	n, src, err := store.ReadAt(path, hash, fileID, dest1, off1, fileLen, true)
+	if err != nil || n != len(dest1) || src != SourceWarmupHead {
+		t.Fatalf("partial head->RAM seam failed: n=%d src=%s err=%v", n, src, err)
+	}
+	if !bytes.Equal(dest1, payload[off1:off1+int64(len(dest1))]) {
+		t.Fatalf("partial head->RAM seam payload mismatch")
+	}
+
+	// Case 2: full head (cov=2 MiB) -> RAM [2 MiB, 2.5 MiB).
+	warm.processWrite(hash, fileID, payload[partialCov:headSize], partialCov)
+	ram.EvictPath(path)
+	ram.Put(path, headSize, headSize+ramBase-1, payload[headSize:headSize+ramBase])
+
+	dest2 := make([]byte, 20480)
+	off2 := headSize - 8192
+	n, src, err = store.ReadAt(path, hash, fileID, dest2, off2, fileLen, true)
+	if err != nil || n != len(dest2) || src != SourceWarmupHead {
+		t.Fatalf("full head->RAM seam failed: n=%d src=%s err=%v", n, src, err)
+	}
+	if !bytes.Equal(dest2, payload[off2:off2+int64(len(dest2))]) {
+		t.Fatalf("full head->RAM seam payload mismatch")
+	}
+
+	// Case 3: RAM [2.5 MiB, 3 MiB) -> verified SSD tail [3 MiB, 4 MiB).
+	ram.Put(path, headSize+ramBase, tailStart-1, payload[headSize+ramBase:tailStart])
+	warm.WriteTail(hash, fileID, payload[tailStart:], tailStart, fileLen, true)
+
+	dest3 := make([]byte, 20480)
+	off3 := tailStart - 4096
+	n, src, err = store.ReadAt(path, hash, fileID, dest3, off3, fileLen, true)
+	if err != nil || n != len(dest3) || src != SourceWarmupTail {
+		t.Fatalf("RAM->tail seam failed: n=%d src=%s err=%v", n, src, err)
+	}
+	if !bytes.Equal(dest3, payload[off3:off3+int64(len(dest3))]) {
+		t.Fatalf("RAM->tail seam payload mismatch")
+	}
+
+	// Case 4: missing either half must return ErrCacheMiss.
+	missBuf := make([]byte, 8192)
+
+	// 4a: head present, RAM right half missing.
+	ram.EvictPath(path)
+	if n, src, err := store.ReadAt(path, hash, fileID, missBuf, headSize-4096, fileLen, true); !errors.Is(err, ErrCacheMiss) || n != 0 || src != SourceNone {
+		t.Fatalf("head present / RAM missing: got n=%d src=%s err=%v, want ErrCacheMiss", n, src, err)
+	}
+
+	// 4b: RAM right half present, head missing (usesWarmup=false and unknown hash).
+	ram.Put(path, headSize, headSize+ramBase-1, payload[headSize:headSize+ramBase])
+	if n, src, err := store.ReadAt(path, hash, fileID, missBuf, headSize-4096, fileLen, false); !errors.Is(err, ErrCacheMiss) || n != 0 || src != SourceNone {
+		t.Fatalf("RAM present / warmup disabled: got n=%d src=%s err=%v, want ErrCacheMiss", n, src, err)
+	}
+	if n, src, err := store.ReadAt(path, "otherhash", fileID, missBuf, headSize-4096, fileLen, true); !errors.Is(err, ErrCacheMiss) || n != 0 || src != SourceNone {
+		t.Fatalf("RAM present / head missing: got n=%d src=%s err=%v, want ErrCacheMiss", n, src, err)
+	}
+
+	// 4c: RAM left half present, tail missing.
+	ram.Put(path, headSize+ramBase, tailStart-1, payload[headSize+ramBase:tailStart])
+	if n, src, err := store.ReadAt(path, "otherhash", fileID, missBuf, tailStart-4096, fileLen, true); !errors.Is(err, ErrCacheMiss) || n != 0 || src != SourceNone {
+		t.Fatalf("RAM present / tail missing: got n=%d src=%s err=%v, want ErrCacheMiss", n, src, err)
+	}
+
+	// 4d: tail present, RAM left half missing.
+	ram.EvictPath(path)
+	if n, src, err := store.ReadAt(path, hash, fileID, missBuf, tailStart-4096, fileLen, true); !errors.Is(err, ErrCacheMiss) || n != 0 || src != SourceNone {
+		t.Fatalf("tail present / RAM missing: got n=%d src=%s err=%v, want ErrCacheMiss", n, src, err)
 	}
 }
