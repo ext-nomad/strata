@@ -3,6 +3,7 @@ package stream
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -24,6 +25,17 @@ const (
 	pumpFillFirstStep = int64(512 << 10) // 512 KiB
 	pumpFillMaxStep   = int64(1 << 20)   // 1 MiB
 )
+
+func formatByteOffset(b int64) string {
+	switch {
+	case b >= 1<<20:
+		return fmt.Sprintf("%.1fMB", float64(b)/(1<<20))
+	case b >= 1<<10:
+		return fmt.Sprintf("%.1fKB", float64(b)/(1<<10))
+	default:
+		return fmt.Sprintf("%dB", b)
+	}
+}
 
 func nextPumpSubstepEnd(offset, end, stepSize, pieceLen, fileOffset int64) int64 {
 	stepEnd := min(offset+stepSize, end)
@@ -368,7 +380,7 @@ func (p *Pump) run(ctx context.Context, doneChan chan struct{}) {
 		curPlayer, hasPlayer := p.currentPlayer()
 		if !hasPlayer || curPlayer < 0 {
 			if logger != nil {
-				logger.Printf("New handle: reset stale MaxCachedOffset %.1fMB → 0", float64(offset)/(1<<20))
+				logger.Printf("New handle for %s: reset stale MaxCachedOffset %s → 0", base, formatByteOffset(offset))
 			}
 			offset = 0
 		}
@@ -453,8 +465,8 @@ func (p *Pump) run(ctx context.Context, doneChan chan struct{}) {
 					reason = ReanchorForward
 				}
 				if logger != nil {
-					logger.Printf("Pump seek re-anchor (%s): %dMB → %dMB (target %dMB)",
-						reason, offset>>20, jump>>20, seekOff>>20)
+					logger.Printf("Pump seek re-anchor (%s) for %s: %dMB → %dMB (target %dMB)",
+						reason, base, offset>>20, jump>>20, seekOff>>20)
 				}
 				offset = jump
 				p.warmupSkipOff.Store(0)

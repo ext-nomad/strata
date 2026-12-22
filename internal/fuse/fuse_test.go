@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -20,6 +22,7 @@ import (
 	"strata/internal/metadb"
 	"strata/internal/policy"
 	"strata/internal/stream"
+	"strata/internal/swarm"
 	"strata/internal/telemetry"
 )
 
@@ -1048,4 +1051,86 @@ func TestCacheMissSingleFlightWakeAndResolveTarget(t *testing.T) {
 			t.Fatalf("fetch[%d] used (%s, %d), want resolved (%s, %d)", i, ft.hash, ft.fileID, resolvedHash, resolvedFileID)
 		}
 	}
+}
+
+func TestEnsureWoken_SuppressesExpectedWakeFailureLogs(t *testing.T) {
+	hash := "0123456789abcdef0123456789abcdef01234567"
+	cases := []struct {
+		name    string
+		wakeErr error
+		wantLog bool
+	}{
+		{name: "ContextCanceledSuppressed", wakeErr: context.Canceled, wantLog: false},
+		{name: "ClosedWhileWakingSuppressed", wakeErr: swarm.ErrTorrentClosedWhileWaking, wantLog: false},
+		{name: "MetadataTimeoutLogged", wakeErr: swarm.ErrMetadataTimeout, wantLog: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf strings.Builder
+			var mu sync.Mutex
+			syncWriter := &lockedStringBuilder{mu: &mu, sb: &logBuf}
+			stdLogger := log.New(syncWriter, "", 0)
+
+			mgr := stream.NewManager(stream.ManagerConfig{})
+			defer mgr.Close()
+
+			fsys := fuse.New(fuse.Config{
+				SourcePath:     "/movies",
+				StdLogger:      stdLogger,
+				SessionManager: mgr,
+				Playback:       mgr.Playback(),
+				Telemetry:      telemetry.New(telemetry.Options{}),
+				SessionFactory: func(cfg stream.SessionConfig) stream.Session {
+					return mgr.Open(cfg)
+				},
+			})
+			defer fsys.Close()
+
+			wakeFn := func(ctx context.Context, magnet string, idx int) error {
+				return tc.wakeErr
+			}
+
+			meta := &fuse.Metadata{
+				Path:   "/movies/" + tc.name + ".mkv",
+				URL:    "http://127.0.0.1/stream?link=" + hash + "&index=1",
+				Size:   64 * 1024 * 1024,
+				Magnet: "magnet:?xt=urn:btih:" + hash,
+			}
+			node := fsys.NewFileNode(meta, wakeFn)
+			rawFH, _, errno := node.Open(context.Background(), uint32(syscall.O_RDONLY))
+			if errno != 0 {
+				t.Fatalf("Open failed: errno=%v", errno)
+			}
+			fh := rawFH.(*fuse.FileHandle)
+			defer fh.Release(context.Background())
+
+			buf := make([]byte, 4096)
+			_, rerr := fh.Read(context.Background(), buf, 0)
+			if rerr == 0 {
+				t.Fatalf("expected Read error on failed wake")
+			}
+
+			fsys.Close()
+			mu.Lock()
+			logged := logBuf.String()
+			mu.Unlock()
+
+			hasWakeFailed := strings.Contains(logged, "wake failed")
+			if hasWakeFailed != tc.wantLog {
+				t.Fatalf("wake failed logged=%v, want %v; log=%q", hasWakeFailed, tc.wantLog, logged)
+			}
+		})
+	}
+}
+
+type lockedStringBuilder struct {
+	mu *sync.Mutex
+	sb *strings.Builder
+}
+
+func (w *lockedStringBuilder) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.sb.Write(p)
 }

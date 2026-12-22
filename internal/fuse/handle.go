@@ -15,6 +15,7 @@ import (
 	"strata/internal/cache"
 	"strata/internal/policy"
 	"strata/internal/stream"
+	"strata/internal/swarm"
 	"strata/internal/telemetry"
 
 	"github.com/hanwen/go-fuse/v2/fs"
@@ -204,7 +205,9 @@ func (h *FileHandle) ensureWoken(ctx context.Context) (string, int, error) {
 			}
 
 			if err != nil {
-				if h.fsys != nil && h.fsys.stdLogger != nil {
+				if h.fsys != nil && h.fsys.stdLogger != nil &&
+					!errors.Is(err, context.Canceled) &&
+					!errors.Is(err, swarm.ErrTorrentClosedWhileWaking) {
 					h.fsys.stdLogger.Printf("wake failed for %s: %v", filepath.Base(h.Path), err)
 				}
 				call.err = err

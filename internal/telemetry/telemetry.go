@@ -13,10 +13,12 @@ type SwarmObserver interface {
 }
 
 type Options struct {
-	Swarm        SwarmObserver   // optional (might be nil)
-	TailSize     int64           // tail zone; if <= 0, used DefaultTailSize (16 MiB)
-	Logger       *logging.Logger // if nil, used logging.New("TTFF")
-	VerdictFloor time.Duration   // optional; if <= 0, used defaultSessionVerdictFloor (25s)
+	Swarm                 SwarmObserver   // optional (might be nil)
+	TailSize              int64           // tail zone; if <= 0, used DefaultTailSize (16 MiB)
+	Logger                *logging.Logger // if nil, used logging.New("TTFF")
+	VerdictFloor          time.Duration   // optional; if <= 0, used defaultSessionVerdictFloor (25s)
+	ProbeVerdictFloor     time.Duration   // optional; if <= 0, used defaultProbeVerdictFloor (8s)
+	ProbeFailureThreshold int             // optional; if <= 0, used defaultProbeFailureThreshold (3)
 }
 
 const DefaultTailSize int64 = 16 * 1024 * 1024

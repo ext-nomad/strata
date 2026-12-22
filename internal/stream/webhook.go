@@ -652,14 +652,17 @@ func NewWebhookHandler(reg *Registry, callbacks WebhookCallbacks) http.HandlerFu
 
 			switch event {
 			case "media.play", "media.resume":
+				now := time.Now()
 				matchState.mu.Lock()
 				wasPaused := matchState.IsPaused
 				if wasPaused {
 					matchState.resetRateWindowLocked()
+					matchState.resetCycleWindowLocked()
+					matchState.lastResumedAt = now
 				}
 				matchState.IsPaused = false
 				matchState.IsStopped = false
-				matchState.ConfirmedAt = time.Now()
+				matchState.ConfirmedAt = now
 				matchState.mu.Unlock()
 				matchState.SetHealthy(true)
 

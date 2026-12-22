@@ -126,8 +126,10 @@ const (
 	ttffTailMinRead            = int64(64 << 10) // 64KB: scanners read at most one Cues probe chunk
 	ttffDeepReadOff            = int64(8 << 20)  // 8MB: header/seek probes go deeper
 	ttffWarmupHeadZone         = int64(64 << 20) // 64MB: aligns with cache.DefaultHeadSize
-	ttffStallDuration          = time.Second
-	defaultSessionVerdictFloor = 25 * time.Second
+	ttffStallDuration            = time.Second
+	defaultSessionVerdictFloor   = 25 * time.Second
+	defaultProbeVerdictFloor     = 8 * time.Second
+	defaultProbeFailureThreshold = 3
 )
 
 // Session tracks one playback open of a virtual MKV.
@@ -239,6 +241,7 @@ func (s *Session) reportSwarmVerdict() {
 		return
 	}
 	if s.servedByNet.Load() {
+		t.resetProbeFailures(s.hash)
 		t.swarm.NotifyReachability(s.hash, true)
 		return
 	}
@@ -246,18 +249,42 @@ func (s *Session) reportSwarmVerdict() {
 		return
 	}
 	opened := s.openedAt.Load()
+	if opened == 0 {
+		return
+	}
 	floor := defaultSessionVerdictFloor
 	if t.verdictFloor > 0 {
 		floor = t.verdictFloor
 	}
-	if opened == 0 || time.Since(time.Unix(0, opened)) < floor {
+	elapsed := time.Since(time.Unix(0, opened))
+	if elapsed >= floor {
+		t.resetProbeFailures(s.hash)
+		if t.logger != nil {
+			t.logger.Printf("[DeadSwarm] session of %s ended after %s with a failed read and nothing served",
+				filepath.Base(s.path), elapsed.Round(time.Second))
+		}
+		t.swarm.NotifyReachability(s.hash, false)
 		return
 	}
-	if t.logger != nil {
-		t.logger.Printf("[DeadSwarm] session of %s ended after %s with a failed read and nothing served",
-			filepath.Base(s.path), time.Since(time.Unix(0, opened)).Round(time.Second))
+	probeFloor := t.probeVerdictFloor
+	if probeFloor <= 0 {
+		probeFloor = min(defaultProbeVerdictFloor, floor)
 	}
-	t.swarm.NotifyReachability(s.hash, false)
+	if elapsed < probeFloor {
+		return
+	}
+	threshold := t.probeFailureThreshold
+	if threshold <= 0 {
+		threshold = defaultProbeFailureThreshold
+	}
+	if count := t.recordProbeFailure(s.hash); count >= threshold {
+		t.resetProbeFailures(s.hash)
+		if t.logger != nil {
+			t.logger.Printf("[DeadSwarm] %d consecutive probe timeouts for %s (last %s) with nothing served",
+				count, filepath.Base(s.path), elapsed.Round(time.Second))
+		}
+		t.swarm.NotifyReachability(s.hash, false)
+	}
 }
 
 func (s *Session) closeSession() {
@@ -338,12 +365,32 @@ type ttffAgg struct {
 
 // TTFFTracker tracks Time-To-First-Frame and playback read latencies.
 type TTFFTracker struct {
-	swarm        SwarmObserver
-	tailSize     int64
-	logger       *logging.Logger
-	verdictFloor time.Duration
-	sessions     sync.Map // path (string) -> *Session
-	stats        ttffAgg
+	swarm                 SwarmObserver
+	tailSize              int64
+	logger                *logging.Logger
+	verdictFloor          time.Duration
+	probeVerdictFloor     time.Duration
+	probeFailureThreshold int
+	probeMu               sync.Mutex
+	probeFailures         map[string]int
+	sessions              sync.Map // path (string) -> *Session
+	stats                 ttffAgg
+}
+
+func (t *TTFFTracker) recordProbeFailure(hash string) int {
+	t.probeMu.Lock()
+	defer t.probeMu.Unlock()
+	if t.probeFailures == nil {
+		t.probeFailures = make(map[string]int)
+	}
+	t.probeFailures[hash]++
+	return t.probeFailures[hash]
+}
+
+func (t *TTFFTracker) resetProbeFailures(hash string) {
+	t.probeMu.Lock()
+	defer t.probeMu.Unlock()
+	delete(t.probeFailures, hash)
 }
 
 // NewTTFFTracker creates a new TTFFTracker instance.
@@ -360,11 +407,22 @@ func NewTTFFTracker(opts Options) *TTFFTracker {
 	if floor <= 0 {
 		floor = defaultSessionVerdictFloor
 	}
+	probeFloor := opts.ProbeVerdictFloor
+	if probeFloor <= 0 {
+		probeFloor = min(defaultProbeVerdictFloor, floor)
+	}
+	probeThreshold := opts.ProbeFailureThreshold
+	if probeThreshold <= 0 {
+		probeThreshold = defaultProbeFailureThreshold
+	}
 	return &TTFFTracker{
-		swarm:        opts.Swarm,
-		tailSize:     tailSize,
-		logger:       lg,
-		verdictFloor: floor,
+		swarm:                 opts.Swarm,
+		tailSize:              tailSize,
+		logger:                lg,
+		verdictFloor:          floor,
+		probeVerdictFloor:     probeFloor,
+		probeFailureThreshold: probeThreshold,
+		probeFailures:         make(map[string]int),
 	}
 }
 

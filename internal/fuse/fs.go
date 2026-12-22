@@ -191,7 +191,11 @@ func (f *FS) ActiveHandleInfos() []stream.ActiveHandleInfo {
 
 // HandleStats counts active handles and those in active use within idleWindow.
 func (f *FS) HandleStats(idleWindow time.Duration) (live, inUse int) {
-	now := time.Now()
+	return f.HandleStatsAt(time.Now(), idleWindow)
+}
+
+// HandleStatsAt counts active handles and those in active use within idleWindow as of now.
+func (f *FS) HandleStatsAt(now time.Time, idleWindow time.Duration) (live, inUse int) {
 	f.RangeHandles(func(h *FileHandle) bool {
 		live++
 		isConfirmedPause := false

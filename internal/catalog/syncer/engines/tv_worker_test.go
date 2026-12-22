@@ -2,15 +2,23 @@ package engines
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	"strata/internal/catalog"
 	"strata/internal/catalog/library"
 	"strata/internal/catalog/providers/prowlarr"
 	"strata/internal/catalog/providers/tmdb"
+	"strata/internal/catalog/providers/torrentio"
 	"strata/internal/config"
 	"strata/internal/metadb"
+	"strata/pkg/logging"
 )
 
 func newTestWorker(t *testing.T) *TVWorker {
@@ -335,6 +343,138 @@ func TestTVWorker_ClassifyStream_Silo(t *testing.T) {
 	}
 	if stream.IsPartialPack {
 		t.Errorf("expected complete pack (10 of 10) not to be marked as partial pack")
+	}
+}
+
+func TestTVWorker_GetStreams_SkipsUnreleasedSeason(t *testing.T) {
+	var prowlarrHits, torrentioHits atomic.Int32
+	prowlarrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		prowlarrHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("[]"))
+	}))
+	defer prowlarrSrv.Close()
+
+	torrentioSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		torrentioHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"streams":[]}`))
+	}))
+	defer torrentioSrv.Close()
+
+	w := newTestWorker(t)
+	w.prowlarr = prowlarr.NewClient(
+		prowlarr.ConfigProwlarr{Enabled: true, URL: prowlarrSrv.URL, APIKey: "k"},
+		prowlarr.WithRetry(catalog.NewRetryPolicy(1, 0)),
+	)
+	tio := torrentio.NewFromConfig(torrentio.Config{
+		Enabled: true,
+		URL:     torrentioSrv.URL,
+		Retry:   catalog.NewRetryPolicy(1, 0),
+	})
+	w.torrentio = tio
+
+	details := &tmdb.TVDetail{
+		NumberOfSeasons:  4,
+		Seasons:          []tmdb.Season{{SeasonNumber: 3, EpisodeCount: 10}, {SeasonNumber: 4, EpisodeCount: 8}},
+		NextEpisodeToAir: &tmdb.NextEpisode{SeasonNumber: 4, EpisodeNumber: 1},
+	}
+
+	streams, searched := w.getStreams(context.Background(), "tt14688458", 125988, "Silo", details, 4)
+	if len(streams) != 0 {
+		t.Fatalf("expected 0 streams for unreleased season, got %d", len(streams))
+	}
+	if prowlarrHits.Load() != 0 {
+		t.Errorf("expected 0 Prowlarr requests for unreleased season, got %d", prowlarrHits.Load())
+	}
+	if torrentioHits.Load() != 0 {
+		t.Errorf("expected 0 Torrentio requests for unreleased season, got %d", torrentioHits.Load())
+	}
+	if searched[4].Complete || searched[4].RawSeen {
+		t.Errorf("expected season 4 search state {Complete:false RawSeen:false}, got %+v", searched[4])
+	}
+}
+
+func TestTVWorker_GetStreams_ProwlarrKeepAndTorrentioLogCount(t *testing.T) {
+	var s01DownloadHits atomic.Int32
+	var prowlarrSrvURL string
+	prowlarrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/search":
+			items := []map[string]any{
+				{
+					"guid":        "guid-s01-unresolved",
+					"title":       "Sample.Show.S01E01.1080p.WEB-DL.H264",
+					"indexer":     "Idx",
+					"size":        2147483648,
+					"seeders":     50,
+					"downloadUrl": prowlarrSrvURL + "/download/s01",
+					"quality":     map[string]any{"quality": map[string]any{"resolution": 1080}},
+				},
+				{
+					"guid":     "guid-s03-resolved",
+					"title":    "Sample.Show.S03E01.1080p.WEB-DL.H264",
+					"indexer":  "Idx",
+					"size":     2147483648,
+					"seeders":  50,
+					"infoHash": "0123456789ABCDEF0123456789ABCDEF01234567",
+					"quality":  map[string]any{"quality": map[string]any{"resolution": 1080}},
+				},
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(items)
+		case "/download/s01":
+			s01DownloadHits.Add(1)
+			http.Error(w, "should not be fetched", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	prowlarrSrvURL = prowlarrSrv.URL
+	defer prowlarrSrv.Close()
+
+	torrentioSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"streams":[
+			{"name":"Torrentio\n1080p","title":"Sample.Show.S04E01.1080p.WEB-DL\n👤 40 💾 1.50 GB","infoHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			{"name":"Torrentio\n1080p","title":"Sample.Show.S04E01.1080p.BluRay\n👤 25 💾 2.00 GB","infoHash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+		]}`))
+	}))
+	defer torrentioSrv.Close()
+
+	var logBuf strings.Builder
+	w := newTestWorker(t)
+	w.logger = logging.NewStd("TVWorker", &logBuf)
+	w.prowlarr = prowlarr.NewClient(
+		prowlarr.ConfigProwlarr{Enabled: true, URL: prowlarrSrv.URL, APIKey: "k"},
+		prowlarr.WithRetry(catalog.NewRetryPolicy(1, 0)),
+	)
+	w.torrentio = torrentio.NewFromConfig(torrentio.Config{
+		Enabled: true,
+		URL:     torrentioSrv.URL,
+		Retry:   catalog.NewRetryPolicy(1, 0),
+	})
+
+	details := &tmdb.TVDetail{
+		NumberOfSeasons: 4,
+		Seasons: []tmdb.Season{
+			{SeasonNumber: 3, EpisodeCount: 1},
+			{SeasonNumber: 4, EpisodeCount: 1},
+		},
+	}
+
+	streams, searched := w.getStreams(context.Background(), "tt9999999", 1, "Sample Show", details, 3, 4)
+	if s01DownloadHits.Load() != 0 {
+		t.Errorf("expected out-of-range S01 download URL not to be resolved, got %d requests", s01DownloadHits.Load())
+	}
+	if len(streams) != 3 {
+		t.Fatalf("expected 3 classified streams (1 Prowlarr S03 + 2 Torrentio S04), got %d", len(streams))
+	}
+	if !searched[3].RawSeen || !searched[4].RawSeen {
+		t.Errorf("expected RawSeen true for seasons 3 and 4, got %+v", searched)
+	}
+	if got := logBuf.String(); !strings.Contains(got, "Torrentio fallback for S[4]: 2 streams from 1 eps") {
+		t.Errorf("expected Torrentio fallback log to report only Torrentio count (2), got:\n%s", got)
 	}
 }
 

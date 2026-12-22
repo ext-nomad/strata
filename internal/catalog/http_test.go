@@ -348,3 +348,40 @@ func TestDoWithPolicyCap(t *testing.T) {
 		t.Errorf("expected error to mention 'all 2 attempts failed', got: %v", err)
 	}
 }
+
+func TestDoWithPolicy_RedactsURLSecretsAndPreservesContextError(t *testing.T) {
+	const secret = "supersecret-token-value"
+	targetURL := "http://127.0.0.1:54321/api?api_key=" + secret + "&page=1"
+	client := &http.Client{
+		Transport: &failingRoundTripper{
+			err: &url.Error{
+				Op:  "Get",
+				URL: targetURL,
+				Err: context.Canceled,
+			},
+		},
+	}
+
+	req, err := http.NewRequest(http.MethodGet, targetURL, nil)
+	if err != nil {
+		t.Fatalf("failed to create request: %v", err)
+	}
+
+	_, err = DoWithPolicy(context.Background(), client, req, NewRetryPolicy(1, 0))
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("error leaked secret: %v", err)
+	}
+	if !strings.Contains(err.Error(), "api_key=***") {
+		t.Fatalf("expected masked api_key in error, got: %v", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled to remain unwrappable, got: %v", err)
+	}
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		t.Fatalf("expected *url.Error to remain unwrappable, got: %v", err)
+	}
+}

@@ -6,10 +6,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 
 	"github.com/anacrolix/torrent/metainfo"
+
+	"strata/internal/catalog"
 )
 
 // TorrentSource is what a release carries beyond its hash: the trackers its indexer
@@ -68,14 +69,14 @@ func MergeTrackers(lists ...[]string) []string {
 	return out
 }
 
-// reSecret matches the per-user credentials trackers put in announce URLs, raw or
-// URL-encoded inside a magnet.
-var reSecret = regexp.MustCompile(`(?i)((?:pk|passkey|authkey|torrent_pass|uk|apikey)(?:=|%3D))[^&%\s"]+`)
-
-// RedactSecrets masks tracker passkeys and API keys before a URL reaches a log: the
-// log is shared when asking for help, the passkey is the user's account.
+// RedactSecrets masks tracker passkeys, API keys, and access tokens before a URL reaches a log.
 func RedactSecrets(s string) string {
-	return reSecret.ReplaceAllString(s, "${1}***")
+	return catalog.RedactSecrets(s)
+}
+
+// RedactError scrubs query-string secrets from err while preserving *url.Error and context unwrapping.
+func RedactError(err error) error {
+	return catalog.RedactError(err)
 }
 
 // releaseFile checks a request's .torrent against the hash the request names; an

@@ -190,11 +190,10 @@ func (c *Client) fetchFromProwlarrStatus(ctx context.Context, imdbID, contentTyp
 		prowlarrType = "tvsearch"
 	}
 
-	apiKey, indexerIDs, _ := c.getParams()
+	_, indexerIDs, _ := c.getParams()
 	baseParams := url.Values{
-		"apikey": []string{apiKey},
-		"type":   []string{prowlarrType},
-		"limit":  []string{"100"},
+		"type":  []string{prowlarrType},
+		"limit": []string{"100"},
 	}
 
 	IndexerIDS := indexerIDs
@@ -348,21 +347,26 @@ func (c *Client) FetchTorrent(ctx context.Context, downloadURL string) (library.
 
 // queryCtx runs one Prowlarr search and returns the raw results.
 func (c *Client) queryCtx(ctx context.Context, params url.Values) ([]ProwlarrResult, error) {
-	_, _, searchURL := c.getParams()
+	apiKey, _, searchURL := c.getParams()
 	req, err := http.NewRequestWithContext(ctx, "GET", searchURL, nil)
 	if err != nil {
+		err = catalog.RedactError(err)
 		c.log().Printf("Error building request: %v", err)
 		return nil, err
 	}
 
 	req.URL.RawQuery = params.Encode()
 
+	if apiKey != "" {
+		req.Header.Set("X-Api-Key", apiKey)
+	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 	req.Header.Set("Accept", "application/json")
 
 	// catalog.DoWithPolicy adds retry (network errors/5xx) with exponential backoff, bounded by ctx's deadline.
 	resp, err := catalog.DoWithPolicy(ctx, c.httpClient, req, c.retry)
 	if err != nil {
+		err = catalog.RedactError(err)
 		c.log().Printf("Error fetching from API: %v", err)
 		return nil, err
 	}
@@ -375,6 +379,7 @@ func (c *Client) queryCtx(ctx context.Context, params url.Values) ([]ProwlarrRes
 
 	var results []ProwlarrResult
 	if err := json.NewDecoder(resp.Body).Decode(&results); err != nil {
+		err = catalog.RedactError(err)
 		c.log().Printf("Error decoding response: %v", err)
 		return nil, err
 	}

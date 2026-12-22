@@ -602,27 +602,69 @@ func (w *TVWorker) getStreams(ctx context.Context, imdbID string, tmdbID int, sh
 		airedSeasonEps[next.SeasonNumber] = next.EpisodeNumber - 1
 	}
 
+	hasSeasonMeta := len(details.Seasons) > 0 || details.NextEpisodeToAir != nil
+	var targetSeasons []int
+	for s := startSeason; s <= endSeason; s++ {
+		if !hasSeasonMeta || airedSeasonEps[s] > 0 {
+			targetSeasons = append(targetSeasons, s)
+		}
+	}
+
+	seasonComplete := make(map[int]seasonSearch, endSeason-startSeason+1)
+	if hasSeasonMeta && len(targetSeasons) == 0 {
+		for s := startSeason; s <= endSeason; s++ {
+			seasonComplete[s] = seasonSearch{Complete: false, RawSeen: false}
+		}
+		return nil, seasonComplete
+	}
+
 	pr := w.getProwlarr()
 	tio := w.getTorrentio()
 
+	rawSeen := make(map[int]bool)
+	markRawSeen := func(streams []prowlarr.Stream) {
+		for _, st := range streams {
+			if span := extractTVSeasonSpan(st.Title); span != nil {
+				for season := span[0]; season <= span[1]; season++ {
+					rawSeen[season] = true
+				}
+				continue
+			}
+			if season := extractTVSeason(st.Title); season > 0 {
+				rawSeen[season] = true
+			}
+		}
+	}
+
 	// Prowlarr primary
 	prowlarrComplete := true
-	if pr != nil {
+	if pr != nil && len(targetSeasons) > 0 {
 		tp := time.Now()
-		var targetSeasons []int
-		for s := startSeason; s <= endSeason; s++ {
-			targetSeasons = append(targetSeasons, s)
+		// Gate before hash resolution so out-of-range or rejected releases from {ImdbId:...}
+		// queries do not spend 20s download-proxy round-trips.
+		keep := func(st prowlarr.Stream) bool {
+			res := w.classifyStreamDetailed(st)
+			if res.Stream == nil {
+				return false
+			}
+			reason, _ := checkTVStreamRange(res.Stream, res.SeasonSpan, startSeason, endSeason, airedSeasonEps)
+			return reason == ""
 		}
-		streams, complete, err := pr.FetchTorrentsStatus(ctx, imdbID, "series", showName, 0, nil, targetSeasons...)
+		resolved, _, filteredOut, complete, err := pr.FetchTorrentsDetailed(ctx, imdbID, "series", showName, 0, keep, targetSeasons...)
 		if err != nil {
 			w.logger.Printf("Prowlarr search failed for %s: %v", showName, err)
-			streams = nil
 			prowlarrComplete = false
-		} else if !complete {
-			w.logger.Printf("Prowlarr answered partially for %s: seasons are not conclusively searched", showName)
-			prowlarrComplete = false
+		} else {
+			if !complete {
+				w.logger.Printf("Prowlarr answered partially for %s: seasons are not conclusively searched", showName)
+				prowlarrComplete = false
+			}
+			// Raw coverage, before the quality gates: a release that names the season counts
+			// even if classifyStream would discard it.
+			markRawSeen(filteredOut)
+			markRawSeen(resolved)
+			allStreams = append(allStreams, dedupStreamsByHash(resolved)...)
 		}
-		allStreams = append(allStreams, dedupStreamsByHash(streams)...)
 		w.logger.Printf("    Prowlarr: %d streams in %v", len(allStreams), time.Since(tp).Round(time.Millisecond))
 	}
 
@@ -635,10 +677,10 @@ func (w *TVWorker) getStreams(ctx context.Context, imdbID string, tmdbID int, sh
 	for _, c := range w.classifyAndFilter(allStreams, startSeason, endSeason, airedSeasonEps) {
 		covered[c.Season] = true
 	}
-	var missing []int
+	var airedMissing []int
 	for s := startSeason; s <= endSeason; s++ {
-		if !covered[s] {
-			missing = append(missing, s)
+		if !covered[s] && airedSeasonEps[s] > 0 {
+			airedMissing = append(airedMissing, s)
 		}
 	}
 
@@ -646,34 +688,16 @@ func (w *TVWorker) getStreams(ctx context.Context, imdbID string, tmdbID int, sh
 	// results rather than replacing them, so ITA releases already found are kept.
 	// A season Prowlarr covered is as complete as Prowlarr's own answer; one it left
 	// to the fallback is complete only if every aired episode was actually fetched.
-	// Raw coverage, before the quality gates: a release that names the season counts
-	// even if classifyStream would discard it.
-	rawSeen := make(map[int]bool)
-	for _, st := range allStreams {
-		if span := extractTVSeasonSpan(st.Title); span != nil {
-			for season := span[0]; season <= span[1]; season++ {
-				rawSeen[season] = true
-			}
-			continue
-		}
-		if season := extractTVSeason(st.Title); season > 0 {
-			rawSeen[season] = true
-		}
-	}
-
-	seasonComplete := make(map[int]seasonSearch, endSeason-startSeason+1)
 	for s := startSeason; s <= endSeason; s++ {
 		seasonComplete[s] = seasonSearch{Complete: prowlarrComplete && covered[s], RawSeen: rawSeen[s]}
 	}
 
-	if len(missing) > 0 {
+	if len(airedMissing) > 0 {
 		tt := time.Now()
 		epsFetched := 0
-		for _, season := range missing {
+		tioStreamsCount := 0
+		for _, season := range airedMissing {
 			epCount := airedSeasonEps[season]
-			if epCount == 0 {
-				continue // no aired episode for this season — nothing legitimate to fetch
-			}
 			seasonFetchFailed := false
 			if tio == nil {
 				// Without a fallback client the season was not searched at all,
@@ -687,6 +711,7 @@ func (w *TVWorker) getStreams(ctx context.Context, imdbID string, tmdbID int, sh
 						continue
 					}
 					epsFetched++
+					tioStreamsCount += len(tioStreams)
 					if len(tioStreams) > 0 {
 						// Same meaning as the Prowlarr side: releases came back for this
 						// season, whatever the gates will make of them.
@@ -709,7 +734,7 @@ func (w *TVWorker) getStreams(ctx context.Context, imdbID string, tmdbID int, sh
 			}
 		}
 		allStreams = dedupStreamsByHash(allStreams)
-		w.logger.Printf("    Torrentio fallback for S%v: %d streams total from %d eps in %v", missing, len(allStreams), epsFetched, time.Since(tt).Round(time.Millisecond))
+		w.logger.Printf("    Torrentio fallback for S%v: %d streams from %d eps in %v", airedMissing, tioStreamsCount, epsFetched, time.Since(tt).Round(time.Millisecond))
 	}
 
 	return w.classifyAndFilter(allStreams, startSeason, endSeason, airedSeasonEps), seasonComplete

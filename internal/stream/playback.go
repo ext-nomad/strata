@@ -50,6 +50,7 @@ type PlaybackState struct {
 	prevInstantRate float64
 	cycleStart      time.Time
 	cycleBytes      int64
+	lastResumedAt   time.Time
 
 	mu  sync.RWMutex
 	reg *Registry
@@ -87,8 +88,16 @@ func (ps *PlaybackState) SetPaused(paused bool) {
 	if ps.IsPaused && !paused {
 		ps.resetRateWindowLocked()
 		ps.resetCycleWindowLocked()
+		ps.lastResumedAt = time.Now()
 	}
 	ps.IsPaused = paused
+}
+
+// LastResumedAt returns the timestamp of the most recent pause-to-resume transition.
+func (ps *PlaybackState) LastResumedAt() time.Time {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	return ps.lastResumedAt
 }
 
 // GetPaused reports whether playback is explicitly paused.
@@ -162,6 +171,7 @@ func (ps *PlaybackState) resetSessionLocked() {
 	ps.DrainRateEWMA = 0
 	ps.resetRateWindowLocked()
 	ps.resetCycleWindowLocked()
+	ps.lastResumedAt = time.Time{}
 	ps.IsPlayer = false
 }
 
@@ -215,6 +225,7 @@ func (ps *PlaybackState) IsInferredPause(hasBufferedLead bool) bool {
 	if !hasBufferedLead {
 		if ps.InferredPaused {
 			ps.InferredPaused = false
+			ps.lastResumedAt = time.Now()
 			if ps.reg != nil && ps.reg.logger != nil {
 				ps.reg.logger.Printf("[Playback] RESUME for %s (inferred, buffer low)", ps.Path)
 			}
@@ -235,6 +246,7 @@ func (ps *PlaybackState) IsInferredPause(hasBufferedLead bool) bool {
 	}
 	if ps.InferredPaused {
 		ps.InferredPaused = false
+		ps.lastResumedAt = time.Now()
 		if ps.reg != nil && ps.reg.logger != nil {
 			ps.reg.logger.Printf("[Playback] RESUME for %s (inferred)", ps.Path)
 		}
@@ -299,6 +311,7 @@ func (ps *PlaybackState) onReadAt(now time.Time, off int64, n int, isPlayer bool
 
 	if ps.ConfirmedAt.IsZero() && ps.InferredPaused {
 		ps.InferredPaused = false
+		ps.lastResumedAt = now
 		if ps.reg != nil && ps.reg.logger != nil {
 			ps.reg.logger.Printf("[Playback] RESUME for %s (inferred)", ps.Path)
 		}

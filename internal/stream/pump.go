@@ -529,8 +529,8 @@ func (p *Pump) reconcileSwarm(now time.Time, chunkSize int64, allowScanThrottle 
 		rd.SetDeadlineState(effectivePlayer, demandRate, false)
 		p.wake()
 		if logger != nil {
-			logger.Printf("[StarvationWatchdog] Revival: pump %dMB vs player %dMB (rates %.1f/%.1f MB/s) — interrupt+shield reset",
-				offset>>20, effectivePlayer>>20, pumpRate/(1024*1024), playerRate/(1024*1024))
+			logger.Printf("[StarvationWatchdog] Revival for %s: pump %dMB vs player %dMB (rates %.1f/%.1f MB/s) — interrupt+shield reset",
+				filepath.Base(p.cfg.Path), offset>>20, effectivePlayer>>20, pumpRate/(1024*1024), playerRate/(1024*1024))
 		}
 		leadLimit, releaseLimit := p.leadLimits(chunkSize, demandRate)
 		return swarmStepResult{

@@ -29,6 +29,9 @@ func BindSessionReleaseCallback(
 					ps.SetStopped(true)
 					ps.SetHealthy(false)
 					playbackRegistry.Delete(d.Path)
+					if stateDB != nil {
+						_ = stateDB.DeletePlaybackState(d.Path)
+					}
 				} else {
 					ps.SetHealthy(false)
 					playbackRegistry.SaveStateToDB(stateDB, ps)

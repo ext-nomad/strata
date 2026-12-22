@@ -180,19 +180,21 @@ func TestTorrentSource(t *testing.T) {
 	}
 
 	// 3. RedactSecrets
-	secretInput := "http://tracker.com/announce?passkey=secret123&name=myfilm&pk=sec456&authkey=auth789&apikey=api000&torrent_pass=tp111&uk=uk222&passkey%3Dencsecret&quality=1080p"
+	secretInput := "http://tracker.com/announce?passkey=secret123&name=myfilm&pk=sec456&authkey=auth789&apikey=api000&api_key=v3key111&api_key%3Dencv3key&X-Plex-Token=plextok&torrent_pass=tp111&uk=uk222&passkey%3Dencsecret&quality=1080p"
 	redacted := RedactSecrets(secretInput)
 
 	if strings.Contains(redacted, "secret123") || strings.Contains(redacted, "sec456") ||
 		strings.Contains(redacted, "auth789") || strings.Contains(redacted, "api000") ||
-		strings.Contains(redacted, "tp111") || strings.Contains(redacted, "uk222") ||
-		strings.Contains(redacted, "encsecret") {
+		strings.Contains(redacted, "v3key111") || strings.Contains(redacted, "encv3key") ||
+		strings.Contains(redacted, "plextok") || strings.Contains(redacted, "tp111") ||
+		strings.Contains(redacted, "uk222") || strings.Contains(redacted, "encsecret") {
 		t.Errorf("RedactSecrets leaked secrets: %s", redacted)
 	}
 	if !strings.Contains(redacted, "passkey=***") || !strings.Contains(redacted, "pk=***") ||
 		!strings.Contains(redacted, "authkey=***") || !strings.Contains(redacted, "apikey=***") ||
-		!strings.Contains(redacted, "torrent_pass=***") || !strings.Contains(redacted, "uk=***") ||
-		!strings.Contains(redacted, "passkey%3D***") {
+		!strings.Contains(redacted, "api_key=***") || !strings.Contains(redacted, "api_key%3D***") ||
+		!strings.Contains(redacted, "X-Plex-Token=***") || !strings.Contains(redacted, "torrent_pass=***") ||
+		!strings.Contains(redacted, "uk=***") || !strings.Contains(redacted, "passkey%3D***") {
 		t.Errorf("RedactSecrets missing masked tokens: %s", redacted)
 	}
 	if !strings.Contains(redacted, "name=myfilm") || !strings.Contains(redacted, "quality=1080p") {

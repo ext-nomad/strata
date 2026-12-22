@@ -14,6 +14,7 @@ import (
 
 	"strata/internal/catalog"
 	"strata/internal/catalog/library"
+	"strata/pkg/logging"
 )
 
 func TestNewClient_EnabledFalse(t *testing.T) {
@@ -77,10 +78,11 @@ func TestClient_SearchAndMapping(t *testing.T) {
 		}
 	]`
 
-	var receivedAPIKey, receivedQuery, receivedIndexerIDs string
+	var receivedAPIKeyHeader, receivedRawQuery, receivedQuery, receivedIndexerIDs string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/search" {
-			receivedAPIKey = r.URL.Query().Get("apikey")
+			receivedAPIKeyHeader = r.Header.Get("X-Api-Key")
+			receivedRawQuery = r.URL.RawQuery
 			receivedQuery = r.URL.Query().Get("query")
 			receivedIndexerIDs = r.URL.Query().Get("indexerIds")
 			w.Header().Set("Content-Type", "application/json")
@@ -109,8 +111,11 @@ func TestClient_SearchAndMapping(t *testing.T) {
 		t.Fatalf("FetchTorrents failed: %v", err)
 	}
 
-	if receivedAPIKey != "test-api-key" {
-		t.Errorf("expected apikey 'test-api-key', got %q", receivedAPIKey)
+	if receivedAPIKeyHeader != "test-api-key" {
+		t.Errorf("expected X-Api-Key header 'test-api-key', got %q", receivedAPIKeyHeader)
+	}
+	if strings.Contains(strings.ToLower(receivedRawQuery), "apikey") {
+		t.Errorf("expected apikey omitted from query string, got %q", receivedRawQuery)
 	}
 	if receivedQuery != "{ImdbId:tt1234567}" {
 		t.Errorf("expected query '{ImdbId:tt1234567}', got %q", receivedQuery)
@@ -285,4 +290,45 @@ func TestClient_FetchTorrent(t *testing.T) {
 			t.Errorf("expected 'apikey=***' in redacted string, got: %s", redacted)
 		}
 	})
+}
+
+func TestClient_QueryErrorDoesNotLeakAPIKey(t *testing.T) {
+	const secretKey = "top-secret-prowlarr-key"
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedURL := closedSrv.URL
+	closedSrv.Close()
+
+	cases := []struct {
+		name string
+		url  string
+	}{
+		{name: "header key on connection refused", url: closedURL},
+		{name: "embedded apikey in base URL", url: closedURL + "?apikey=" + secretKey},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			client := NewClient(
+				ConfigProwlarr{
+					Enabled: true,
+					URL:     tc.url,
+					APIKey:  secretKey,
+				},
+				WithRetry(catalog.NewRetryPolicy(1, 0)),
+				WithLogger(logging.New("Prowlarr", &logBuf)),
+			)
+
+			_, err := client.FetchTorrents(context.Background(), "tt1234567", "movie", "Test Movie", 2024)
+			if err == nil {
+				t.Fatal("expected network error, got nil")
+			}
+			if strings.Contains(err.Error(), secretKey) {
+				t.Errorf("returned error leaked API key: %v", err)
+			}
+			if strings.Contains(logBuf.String(), secretKey) {
+				t.Errorf("log output leaked API key: %s", logBuf.String())
+			}
+		})
+	}
 }

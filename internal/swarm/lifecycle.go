@@ -23,6 +23,12 @@ const (
 	reacquireRegistrationWait = 5 * time.Second
 )
 
+// ErrMetadataTimeout indicates metadata retrieval timed out before any info dict arrived.
+var ErrMetadataTimeout = errors.New("torrent metadata timeout")
+
+// ErrTorrentClosedWhileWaking indicates the torrent closed before metadata arrived during Wake.
+var ErrTorrentClosedWhileWaking = errors.New("torrent closed while waiting for metadata")
+
 // AddTorrent adds a torrent spec to the Engine and attaches L2 caching and trackers.
 func (e *Engine) AddTorrent(spec *torrent.TorrentSpec, title string) (*Torrent, error) {
 	if spec == nil {
@@ -57,6 +63,7 @@ func (e *Engine) AddTorrent(spec *torrent.TorrentSpec, title string) (*Torrent, 
 	if existing != nil {
 		tor := existing.Underlying()
 		if tor != nil {
+			existing.releasePending.Store(false)
 			newTiers := existing.mergeSpecTrackers(spec.Trackers)
 			existing.addExpiredTime(e.disconnectTimeout())
 			if len(newTiers) > 0 {
@@ -100,6 +107,7 @@ func (e *Engine) AddTorrent(spec *torrent.TorrentSpec, title string) (*Torrent, 
 	e.torrentsMu.Lock()
 	if existing, ok := e.torrents[hash]; ok && existing != nil {
 		e.torrentsMu.Unlock()
+		existing.releasePending.Store(false)
 		exTor := existing.Underlying()
 		if t.tor != nil && t.tor != exTor {
 			t.drop()
@@ -138,6 +146,7 @@ func (e *Engine) GetTorrent(hashHex string) *Torrent {
 	e.torrentsMu.RUnlock()
 
 	if torr != nil {
+		torr.releasePending.Store(false)
 		torr.addExpiredTime(timeout)
 		return torr
 	}
@@ -223,6 +232,12 @@ func (e *Engine) ReleaseTorrent(hash string, fileID int) bool {
 	}
 	if tr := e.SetStreamingPriority(hash, false); tr != nil {
 		tr.SetAggressiveMode(false, 0)
+	}
+	if parsed, err := ParseInfoHash(hash); err == nil && e.hasInFlightWake(parsed) {
+		if tr := e.PeekTorrent(hash); tr != nil && !tr.GotInfo() {
+			tr.releasePending.Store(true)
+			return true
+		}
 	}
 	e.DropTorrent(hash)
 	return true
@@ -336,6 +351,7 @@ func (e *Engine) ReacquireTorrent(hash string) bool {
 	}
 	timeout := e.disconnectTimeout()
 	if t := e.PeekTorrent(hash); t != nil && t.Underlying() != nil {
+		t.releasePending.Store(false)
 		t.addExpiredTime(timeout)
 		return true
 	}
@@ -365,6 +381,7 @@ func (e *Engine) ReacquireTorrent(hash string) bool {
 		}
 	}
 	if tr := e.waitForRegistration(context.Background(), hash, reacquireRegistrationWait); tr != nil && tr.Underlying() != nil {
+		tr.releasePending.Store(false)
 		tr.addExpiredTime(timeout)
 		return true
 	}
@@ -397,6 +414,7 @@ func (e *Engine) Wake(ctx context.Context, magnetURL string, fileIdx int) error 
 	var t *Torrent
 	if existing := e.PeekTorrent(hashHex); existing != nil && existing.Underlying() != nil {
 		t = existing
+		t.releasePending.Store(false)
 		t.addExpiredTime(e.disconnectTimeout())
 		if tor := existing.Underlying(); tor != nil {
 			newTiers := existing.mergeSpecTrackers(spec.Trackers)
@@ -423,7 +441,8 @@ func (e *Engine) Wake(ctx context.Context, magnetURL string, fileIdx int) error 
 		return fmt.Errorf("torrent closed while waking: %s", hashHex)
 	}
 
-	if !hasGotInfo(tor) {
+	fetchedFromSwarm := !hasGotInfo(tor)
+	if fetchedFromSwarm {
 		remaining := time.Until(wakeDeadline)
 		if remaining <= 0 {
 			remaining = 5 * time.Second
@@ -431,14 +450,29 @@ func (e *Engine) Wake(ctx context.Context, magnetURL string, fileIdx int) error 
 		timer := time.NewTimer(remaining)
 		defer timer.Stop()
 
+		onMetadataTimeout := func() error {
+			logger.Printf("Metadata timeout for %s", hashHex)
+			e.NotifyReachability(hashHex, false)
+			if t.releasePending.Swap(false) || !t.isPriority.Load() {
+				t.Close()
+			}
+			return fmt.Errorf("%w (%v): %s", ErrMetadataTimeout, policy.WakeTimeout, hashHex)
+		}
+
 		select {
 		case <-tor.GotInfo():
 		case <-tor.Closed():
-			return fmt.Errorf("torrent closed while waiting for metadata: %s", hashHex)
+			t.releasePending.Store(false)
+			return fmt.Errorf("%w: %s", ErrTorrentClosedWhileWaking, hashHex)
 		case <-timer.C:
-			logger.Printf("Metadata timeout for %s", hashHex)
-			return fmt.Errorf("torrent metadata timeout (%v): %s", policy.WakeTimeout, hashHex)
+			return onMetadataTimeout()
 		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return onMetadataTimeout()
+			}
+			if t.releasePending.Swap(false) || !t.isPriority.Load() {
+				t.Close()
+			}
 			return ctx.Err()
 		}
 	}
@@ -459,9 +493,14 @@ func (e *Engine) Wake(ctx context.Context, magnetURL string, fileIdx int) error 
 	t.syncInfoBytes(tor)
 	_ = t.SortedFileStats()
 	t.addExpiredTime(e.disconnectTimeout())
-	e.NotifyReachability(hashHex, true)
+	if fetchedFromSwarm {
+		e.NotifyReachability(hashHex, true)
+	}
 	endAsyncWake()
 	e.forceSaveTorrent(t)
+	if t.releasePending.Swap(false) && !t.isPriority.Load() {
+		t.Close()
+	}
 
 	return nil
 }
@@ -590,6 +629,9 @@ func (e *Engine) hasRecentRegistrationFailure(hashHex string) bool {
 func (e *Engine) SetPriorityHolder(hash, key string, active bool) *Torrent {
 	t := e.PeekTorrent(hash)
 	if t != nil {
+		if active {
+			t.releasePending.Store(false)
+		}
 		t.setPriorityHolder(key, active)
 	}
 	return t
@@ -599,6 +641,9 @@ func (e *Engine) SetPriorityHolder(hash, key string, active bool) *Torrent {
 func (e *Engine) SetStreamingPriority(hash string, active bool) *Torrent {
 	t := e.PeekTorrent(hash)
 	if t != nil {
+		if active {
+			t.releasePending.Store(false)
+		}
 		t.setPriority(active)
 	}
 	return t

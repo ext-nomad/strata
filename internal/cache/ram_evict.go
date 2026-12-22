@@ -99,7 +99,7 @@ func (r *RAM) reportEviction(path, reason string, size int64) {
 	r.evictedBytes.Add(size)
 	r.evictedEvents.Add(1)
 	if r.logger != nil {
-		if reason == "budget" {
+		if reason == "budget" || reason == "stale" {
 			r.logger.Debugf("[RaCache] Evicted %d bytes for %s (reason: %s)", size, path, reason)
 		} else {
 			r.logger.Infof("[RaCache] Evicted %d bytes for %s (reason: %s)", size, path, reason)

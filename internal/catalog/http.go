@@ -2,13 +2,56 @@ package catalog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sync"
 	"time"
 )
+
+// reSecret matches per-user credentials and API keys in query strings, raw or URL-encoded.
+var reSecret = regexp.MustCompile(`(?i)((?:pk|passkey|authkey|torrent_pass|uk|api_?key|x-plex-token)(?:=|%3D))[^&%\s"]+`)
+
+// RedactSecrets masks tracker passkeys, API keys, and access tokens before text reaches logs.
+func RedactSecrets(s string) string {
+	return reSecret.ReplaceAllString(s, "${1}***")
+}
+
+// RedactError scrubs query-string secrets from err while preserving *url.Error
+// metadata and context cancellation unwrapping where possible.
+func RedactError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue != nil && ue == err {
+		redactedURL := RedactSecrets(ue.URL)
+		redactedInner := RedactError(ue.Err)
+		if redactedURL == ue.URL && redactedInner == ue.Err {
+			return err
+		}
+		cp := *ue
+		cp.URL = redactedURL
+		cp.Err = redactedInner
+		return &cp
+	}
+	msg := err.Error()
+	redacted := RedactSecrets(msg)
+	if redacted == msg {
+		return err
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("%s: %w", redacted, context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("%s: %w", redacted, context.DeadlineExceeded)
+	default:
+		return errors.New(redacted)
+	}
+}
 
 // defaultMaxAttempts and defaultBaseDelay are the compiled-in fallback values.
 const (
@@ -142,7 +185,7 @@ func DoWithAttempts(ctx context.Context, client *http.Client, req *http.Request,
 
 		resp, err := client.Do(attemptReq)
 		if err != nil {
-			lastErr = err
+			lastErr = RedactError(err)
 			continue
 		}
 

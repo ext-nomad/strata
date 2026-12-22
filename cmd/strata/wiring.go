@@ -100,41 +100,55 @@ func buildHandleGCChecker(
 	fuseFS *fuse.FS,
 	playbackRegistry *stream.Registry,
 ) func() stream.HandleCounts {
-	const confirmedHandleIdleWindow = 15 * time.Minute
 	return func() stream.HandleCounts {
-		now := time.Now()
-		var live, inUse int
-		if fuseFS != nil {
-			live, inUse = fuseFS.HandleStats(fuse.HandleIdleWindow)
-		}
-		paused := 0
-		if fuseFS != nil {
-			fuseFS.RangeHandles(func(h *fuse.FileHandle) bool {
-				idle := now.Sub(h.LastActivity())
-				if idle <= fuse.HandleIdleWindow {
-					return true
-				}
-				var ps *stream.PlaybackState
-				if playbackRegistry != nil {
-					if found, ok := playbackRegistry.Get(h.Path); ok {
-						ps = found
-					}
-				}
-				if ps == nil {
-					return true
-				}
-				if ps.IsPausedState() || ps.IsConfirmedPaused() || (ps.IsConfirmedPlayback() && idle <= confirmedHandleIdleWindow) {
-					paused++
-				}
+		return evalHandleGCCounts(fuseFS, playbackRegistry, time.Now())
+	}
+}
+
+func evalHandleGCCounts(
+	fuseFS *fuse.FS,
+	playbackRegistry *stream.Registry,
+	now time.Time,
+) stream.HandleCounts {
+	const confirmedHandleIdleWindow = 15 * time.Minute
+	var live, inUse int
+	if fuseFS != nil {
+		live, inUse = fuseFS.HandleStatsAt(now, fuse.HandleIdleWindow)
+	}
+	paused := 0
+	if fuseFS != nil {
+		fuseFS.RangeHandles(func(h *fuse.FileHandle) bool {
+			idle := now.Sub(h.LastActivity())
+			if idle <= fuse.HandleIdleWindow {
 				return true
-			})
-		}
-		return stream.HandleCounts{
-			Live:       live,
-			InUse:      inUse,
-			Paused:     paused,
-			IdleWindow: fuse.HandleIdleWindow,
-		}
+			}
+			var ps *stream.PlaybackState
+			if playbackRegistry != nil {
+				if found, ok := playbackRegistry.Get(h.Path); ok {
+					ps = found
+				} else if hash, _ := h.HashSnapshot(); hash != "" {
+					ps = playbackRegistry.FindByHash(hash)
+				}
+			}
+			if ps == nil || ps.IsConfirmedPaused() {
+				// Confirmed-paused handles are already counted in inUse by HandleStatsAt.
+				return true
+			}
+			recentlyResumed := false
+			if resumedAt := ps.LastResumedAt(); !resumedAt.IsZero() && now.Sub(resumedAt) <= fuse.HandleIdleWindow {
+				recentlyResumed = true
+			}
+			if ps.IsPausedState() || (ps.IsConfirmedPlayback() && (idle <= confirmedHandleIdleWindow || recentlyResumed)) {
+				paused++
+			}
+			return true
+		})
+	}
+	return stream.HandleCounts{
+		Live:       live,
+		InUse:      inUse,
+		Paused:     paused,
+		IdleWindow: fuse.HandleIdleWindow,
 	}
 }
 

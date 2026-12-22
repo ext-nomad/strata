@@ -411,3 +411,24 @@ func TestClient_ErrorHandling(t *testing.T) {
 		}
 	})
 }
+
+func TestClient_NetworkErrorRedactsAPIKey(t *testing.T) {
+	const secretKey = "tmdb-v3-secret-key"
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedURL := closedSrv.URL
+	closedSrv.Close()
+
+	client := newTestClient(closedURL, secretKey)
+
+	if _, err := client.DiscoverMovies(context.Background(), "en", "2024-01-01", "2024-01-31", 1); err == nil {
+		t.Fatal("DiscoverMovies expected error on closed server, got nil")
+	} else if strings.Contains(err.Error(), secretKey) {
+		t.Errorf("DiscoverMovies error leaked API key: %v", err)
+	}
+
+	if _, err := client.MovieDetails(context.Background(), 42); err == nil {
+		t.Fatal("MovieDetails expected error on closed server, got nil")
+	} else if strings.Contains(err.Error(), secretKey) {
+		t.Errorf("MovieDetails error leaked API key: %v", err)
+	}
+}

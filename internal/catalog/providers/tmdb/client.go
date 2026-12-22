@@ -187,12 +187,12 @@ func (c *Client) ExternalIDs(ctx context.Context, tmdbID int) (string, error) {
 	urlStr := fmt.Sprintf("%s/movie/%d/external_ids?api_key=%s", c.getBaseURL(), tmdbID, c.getAPIKey())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
 	if err != nil {
-		return "", err
+		return "", catalog.RedactError(err)
 	}
 
 	resp, err := catalog.DoWithPolicy(ctx, c.http, req, c.retry)
 	if err != nil {
-		return "", fmt.Errorf("tmdb: request error for movie/%d/external_ids: %w", tmdbID, err)
+		return "", fmt.Errorf("tmdb: request error for movie/%d/external_ids: %w", tmdbID, catalog.RedactError(err))
 	}
 	defer resp.Body.Close()
 
@@ -224,12 +224,12 @@ func (c *Client) TVExternalIDs(ctx context.Context, tmdbID int) (string, error) 
 	urlStr := fmt.Sprintf("%s/tv/%d/external_ids?api_key=%s", c.getBaseURL(), tmdbID, c.getAPIKey())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
 	if err != nil {
-		return "", err
+		return "", catalog.RedactError(err)
 	}
 
 	resp, err := catalog.DoWithPolicy(ctx, c.http, req, c.retry)
 	if err != nil {
-		return "", fmt.Errorf("tmdb: request error for tv/%d/external_ids: %w", tmdbID, err)
+		return "", fmt.Errorf("tmdb: request error for tv/%d/external_ids: %w", tmdbID, catalog.RedactError(err))
 	}
 	defer resp.Body.Close()
 
@@ -261,12 +261,12 @@ func (c *Client) MovieDetails(ctx context.Context, tmdbID int) (*MovieDetail, er
 	urlStr := fmt.Sprintf("%s/movie/%d?api_key=%s&append_to_response=watch/providers", c.getBaseURL(), tmdbID, c.getAPIKey())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
 	if err != nil {
-		return nil, err
+		return nil, catalog.RedactError(err)
 	}
 
 	resp, err := catalog.DoWithPolicy(ctx, c.http, req, c.retry)
 	if err != nil {
-		return nil, fmt.Errorf("tmdb: request error for movie/%d: %w", tmdbID, err)
+		return nil, fmt.Errorf("tmdb: request error for movie/%d: %w", tmdbID, catalog.RedactError(err))
 	}
 	defer resp.Body.Close()
 
@@ -292,12 +292,12 @@ func (c *Client) TVDetails(ctx context.Context, tmdbID int) (*TVDetail, error) {
 	urlStr := fmt.Sprintf("%s/tv/%d?api_key=%s&append_to_response=watch/providers", c.getBaseURL(), tmdbID, c.getAPIKey())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
 	if err != nil {
-		return nil, err
+		return nil, catalog.RedactError(err)
 	}
 
 	resp, err := catalog.DoWithPolicy(ctx, c.http, req, c.retry)
 	if err != nil {
-		return nil, fmt.Errorf("tmdb: request error for tv/%d: %w", tmdbID, err)
+		return nil, fmt.Errorf("tmdb: request error for tv/%d: %w", tmdbID, catalog.RedactError(err))
 	}
 	defer resp.Body.Close()
 
@@ -326,12 +326,12 @@ func (c *Client) TVAlternativeTitles(ctx context.Context, tmdbID int) ([]string,
 	urlStr := fmt.Sprintf("%s/tv/%d/alternative_titles?api_key=%s", c.getBaseURL(), tmdbID, c.getAPIKey())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
 	if err != nil {
-		return nil, err
+		return nil, catalog.RedactError(err)
 	}
 
 	resp, err := catalog.DoWithPolicy(ctx, c.http, req, c.retry)
 	if err != nil {
-		return nil, fmt.Errorf("tmdb: request error for tv/%d/alternative_titles: %w", tmdbID, err)
+		return nil, fmt.Errorf("tmdb: request error for tv/%d/alternative_titles: %w", tmdbID, catalog.RedactError(err))
 	}
 	defer resp.Body.Close()
 
@@ -419,12 +419,12 @@ func (c *Client) SearchMovie(ctx context.Context, query, year string) (int, erro
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
 	if err != nil {
-		return 0, err
+		return 0, catalog.RedactError(err)
 	}
 
 	resp, err := catalog.DoWithPolicy(ctx, c.http, req, c.retry)
 	if err != nil {
-		return 0, err
+		return 0, catalog.RedactError(err)
 	}
 	defer resp.Body.Close()
 
@@ -498,12 +498,12 @@ func (c *Client) fetchDiscoverPage(ctx context.Context, urlStr string) ([]Movie,
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
 	if err != nil {
-		return nil, err
+		return nil, catalog.RedactError(err)
 	}
 
 	resp, err := catalog.DoWithPolicy(ctx, c.http, req, c.retry)
 	if err != nil {
-		return nil, err
+		return nil, catalog.RedactError(err)
 	}
 	defer resp.Body.Close()
 
@@ -522,12 +522,12 @@ func (c *Client) fetchTVPage(ctx context.Context, urlStr string) ([]TVShow, erro
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
 	if err != nil {
-		return nil, err
+		return nil, catalog.RedactError(err)
 	}
 
 	resp, err := catalog.DoWithPolicy(ctx, c.http, req, c.retry)
 	if err != nil {
-		return nil, err
+		return nil, catalog.RedactError(err)
 	}
 	defer resp.Body.Close()
 

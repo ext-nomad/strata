@@ -52,8 +52,9 @@ type Torrent struct {
 	bytesWrittenData    int64
 	lastTimeSpeed       time.Time
 
-	expiredTime time.Time
-	isPriority  atomic.Bool
+	expiredTime    time.Time
+	isPriority     atomic.Bool
+	releasePending atomic.Bool
 
 	closed     chan struct{}
 	closedOnce sync.Once
