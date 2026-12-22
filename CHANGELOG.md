@@ -2,6 +2,25 @@
 
 All notable changes to Strata are documented in this file.
 
+## [1.0.1] - 2026-12-22
+
+### Fixed
+
+- Prevented over-budget L1 eviction from punching holes at the pump frontier by adding chunk-alignment slack to the lead limit, enforcing `leadLimit` while paused, and evicting non-playhead and behind-playhead buffers before forward cache.
+- Stitched reads spanning `WarmStore` head/tail and L1 `RAM` boundaries in `Store.ReadAt` to avoid false cache misses and backward pump re-anchors.
+- Preserved confirmed-player tail playback progress, froze remaining grace time while file handles remain open, and silenced false `StarvationWatchdog` revivals once the pump reaches EOF.
+- Guarded startup tail probes against forward pump re-anchoring on unconfirmed sessions, preserved cold-start `TTFF` warmup flags across repeated opens, and cleaned up `SwarmBackpressure OFF` log output when unconstrained.
+- Rescued stuck `PiecePriorityNow` requests and evicted stalled non-sole-source peers even during swarm braking or with distant playout deadlines, added post-seek grace to the `TailHedge` circuit breaker, and removed the post-warmup `3 MB/s` `cycleCap` floor that pinned `demandRate` at `3072 KB/s`.
+- Moved the Prowlarr API key from query strings to the `X-Api-Key` header and redacted secrets from Prowlarr and TMDB HTTP error logs.
+- Deleted stopped `PlaybackState` records from SQLite on session release, prevented false `HandleGC` leak warnings right after resuming from long pauses, and hardened lazy metadata wake cancellation with repeated probe-timeout `DeadSwarm` tracking.
+- Skipped unaired TV seasons during catalog sync, fixed Torrentio fallback stream count logging, and reduced routine `SwarmThrottle` and stale L1 eviction log noise.
+
+### Changed
+
+- Replaced Docker entrypoint FIFO/tee logging and midnight truncation with Go `RotatingFileWriter` (`strata.log` and syncer logs) and a `LogHub.Tail` fallback for `GET /api/logs`.
+- Split vendored `[PieceParole]` and `[PeerBan]` log prefixes from `[AdaptiveShield]` and renamed the dashboard corruption legend dot to `Corrupt Piece`.
+- Isolated per-client ban/blocklist state and per-torrent steal counters in vendored `anacrolix/torrent` to run `test/e2e` in parallel, scoped GitHub Actions CI checks by changed paths with a separate release workflow, and added Web UI screenshots to `README.md`.
+
 ## [1.0.0] - 2026-12-21
 
 ### Added
