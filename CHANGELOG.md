@@ -2,6 +2,27 @@
 
 All notable changes to Strata are documented in this file.
 
+## [1.0.2] - 2026-12-22
+
+### Added
+
+- Automatic STUN-based external UDP port discovery and keepalive (`internal/swarm/stun.go`) sharing the uTP/DHT UDP socket via `ClientConfig.ListenPacket`. It verifies Endpoint-Independent Mapping against two distinct STUN servers, disables mapping automatically on Symmetric NAT, and re-probes on NAT rebinding.
+- Atomic `Client.SetMappedUDPPort` / `MappedUDPPort` in vendored `anacrolix/torrent` wired into `incomingPeerPort()` (trackers, BEP 10 `p`, BEP 40) and `dhtPort()`, plus `Client.HolepunchConnectedCount()`.
+- Peer transport and NAT counters in `/metrics` under `engine` (`active_peers`, `seeders`, `utp_peers` per torrent, `holepunch_connected_total`, and `nat_mapped_port` when active).
+
+### Fixed
+
+- Filtered and normalized tracker URLs before `AddTrackers` (scheme allowlist, IPv6 literal and `udp6://` drop when IPv6 is disabled, UDP port validation, `/announce/announce` suffix collapse, and cross-tier deduplication).
+- Retried UDP tracker announces once with a fresh `ActionConnect` on `"Connection ID missmatch."` responses.
+- Isolated `"Torrent not registered"` and `"Unregistered torrent"` rejections in a per-`(torrent, tracker)` cooldown instead of cooling the tracker client-wide, expanded reachability error classification (HTTP 5xx/404/410, decode errors, `*net.OpError`, `io.EOF`), and skipped cooled-down trackers in both `AnnounceTracked` and the regular announce dispatcher (except `event=stopped`).
+- Removed the torrent-wide 60s inbound PEX discard cooldown in `pexconn.go` while retaining the per-peer 45s rate limit.
+- Suppressed redundant `ut_holepunch` rendezvous retries by requiring `ut_pex` membership in `remoteLiveConns`, ranking relays by `PexHolepunchSupport` and uTP with a cap of 2 relays per target, applying a bounded 5m per-`(relay, target)` cooldown and stale-entry pruning, normalizing little-endian `NoSupport` error codes (`0x03000000` -> `3`), and caching `NoSupport` targets per torrent for 30m.
+
+### Changed
+
+- Ordered `AnnounceTracked` to query previously healthy trackers first with a bounded pool of 16 workers, and reported deduplicated unique peer counts alongside `active`/`seeds`/`utp` in `[DiscoveryBoost]` logs.
+- Preferred uTP dialers with `NominalDialTimeout` for incoming `ut_holepunch` `Connect` attempts and advertised `PexHolepunchSupport` in PEX flags.
+
 ## [1.0.1] - 2026-12-22
 
 ### Fixed
