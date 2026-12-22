@@ -109,6 +109,10 @@ type Torrent struct {
 	// the tracker for other torrents. Guarded by t.cl.announceCooldownMu.
 	unregisteredTrackers map[string]time.Time
 
+	// holepunchNoSupport caches targets that reported ut_holepunch NoSupport.
+	// Guarded by t.cl.lock().
+	holepunchNoSupport map[netip.AddrPort]time.Time
+
 	// chunkLatencySamples tracks rolling response-time samples per chunk size, used to compute
 	// a p95 threshold for tail-hedging urgent pieces (see chunkP95/recordLatency). Fixed-size ring buffer per size.
 	chunkLatencyMu      sync.Mutex
@@ -3847,9 +3851,11 @@ func (t *Torrent) handleReceivedUtHolepunchMsg(msg utHolepunch.Msg, sender *Peer
 		initiateConn(opts, true)
 		return nil
 	case utHolepunch.Error:
+		normCode := normalizeHolepunchErrCode(msg.ErrCode)
 		torrent.Add("holepunch error messages received", 1)
-		torrent.Add(fmt.Sprintf("holepunch error code %d", msg.ErrCode), 1)
-		t.logger.Levelf(log.Debug, "received ut_holepunch error message from %v: %v", sender, msg.ErrCode)
+		torrent.Add(fmt.Sprintf("holepunch error code %d", normCode), 1)
+		t.recordHolepunchErrorLocked(sender, msg.AddrPort, normCode, time.Now())
+		t.logger.Levelf(log.Debug, "received ut_holepunch error message from %v: %v (raw %d)", sender, normCode, msg.ErrCode)
 		return nil
 	default:
 		return fmt.Errorf("unhandled msg type %v", msg.MsgType)
@@ -3869,24 +3875,7 @@ func addrPortProtocolStr(addrPort netip.AddrPort) string {
 }
 
 func (t *Torrent) trySendHolepunchRendezvous(addrPort netip.AddrPort) error {
-	rzsSent := 0
-	for pc := range t.conns {
-		if !pc.supportsExtension(utHolepunch.ExtensionName) {
-			continue
-		}
-		if pc.supportsExtension(pp.ExtensionNamePex) {
-			if !g.MapContains(pc.pex.remoteLiveConns, addrPort) {
-				continue
-			}
-		}
-		t.logger.Levelf(log.Debug, "sent ut_holepunch rendezvous message to %v for %v", pc, addrPort)
-		sendUtHolepunchMsg(pc, utHolepunch.Rendezvous, addrPort, 0)
-		rzsSent++
-	}
-	if rzsSent == 0 {
-		return errors.New("no eligible relays")
-	}
-	return nil
+	return t.trySendHolepunchRendezvousLocked(addrPort, time.Now())
 }
 
 func (t *Torrent) getDialTimeoutUnlocked() time.Duration {

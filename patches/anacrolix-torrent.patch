@@ -2150,7 +2150,18 @@
  	pex              pexConnState
  
  	// The pieces the peer has claimed to have.
-@@ -266,6 +268,7 @@ func (cn *PeerConn) onClose() {
+@@ -107,7 +109,9 @@ type PeerConn struct {
+ 
+ 	requestState requestStrategy.PeerRequestState
+ 
+-	outstandingHolepunchingRendezvous map[netip.AddrPort]struct{}
++	// Tracks recent ut_holepunch rendezvous attempts/errors per target on this relay.
++	// Guarded by t.cl.lock().
++	holepunchCooldown map[netip.AddrPort]time.Time
+ 
+ 	// Hash requests sent to the peer. If there's an issue we probably don't want to reissue these,
+ 	// because I haven't implemented it smart enough yet.
+@@ -266,6 +270,7 @@ func (cn *PeerConn) onClose() {
  }
  
  func (cn *PeerConn) onClose() {
@@ -2158,7 +2169,7 @@
  	cn.deleteAllPeerRequests()
  	if cn.pex.IsEnabled() {
  		cn.pex.Close()
-@@ -1092,6 +1095,7 @@ func (c *PeerConn) mainReadLoop() (err error) {
+@@ -1092,6 +1097,7 @@ func (c *PeerConn) mainReadLoop() (err error) {
  			}
  			if !c.fastEnabled() {
  				c.deleteAllRequests("choked by non-fast PeerConn")
@@ -2166,7 +2177,7 @@
  			} else { //nolint:staticcheck // SA9003: intentionally empty, see comment below
  				// We don't decrement pending requests here, let's wait for the peer to either
  				// reject or satisfy the outstanding requests. Additionally, some peers may unchoke
-@@ -1099,6 +1103,17 @@ func (c *PeerConn) mainReadLoop() (err error) {
+@@ -1099,6 +1105,17 @@ func (c *PeerConn) mainReadLoop() (err error) {
  				// in the meanwhile. I think a peer's ability to abuse this should be limited: they
  				// could let us request a lot of stuff, then choke us and never reject, but they're
  				// only a single peer, our chunk balancing should smooth over this abuse.
@@ -2184,7 +2195,7 @@
  			}
  			c.peerChoking = true
  			c.updateExpectingChunks()
-@@ -1356,7 +1371,36 @@ func (c *PeerConn) setRetryUploadTimer(delay time.Dura
+@@ -1356,7 +1373,36 @@ func (c *PeerConn) setRetryUploadTimer(delay time.Dura
  		c.uploadTimer = time.AfterFunc(delay, c.tickleWriter)
  	} else {
  		c.uploadTimer.Reset(delay)
@@ -2221,7 +2232,7 @@
  }
  
  // Also handles choking and unchoking of the remote peer.
-@@ -1448,6 +1492,9 @@ func (c *PeerConn) pexPeerFlags() pp.PexPeerFlags {
+@@ -1448,6 +1494,9 @@ func (c *PeerConn) pexPeerFlags() pp.PexPeerFlags {
  	if c.utp() {
  		f |= pp.PexSupportsUtp
  	}
@@ -2231,7 +2242,7 @@
  	return f
  }
  
-@@ -1806,7 +1853,31 @@ func (cn *PeerConn) nominalMaxRequests() maxRequests {
+@@ -1806,7 +1855,31 @@ func (cn *PeerConn) nominalMaxRequests() maxRequests {
  
  // The actual value to use as the maximum outbound requests.
  func (cn *PeerConn) nominalMaxRequests() maxRequests {
@@ -2264,7 +2275,7 @@
  }
  
  // Set the Peer loggers. This is given Client loggers, and later Torrent loggers when the Torrent is
-@@ -1995,7 +2066,8 @@ func (cn *PeerConn) request(r RequestIndex) (more bool
+@@ -1995,7 +2068,8 @@ func (cn *PeerConn) request(r RequestIndex) (more bool
  	if cn.requestState.Requests.Contains(r) {
  		return true, nil
  	}
@@ -2274,7 +2285,7 @@
  		return true, errors.New("too many outstanding requests")
  	}
  	cn.requestState.Requests.Add(r)
-@@ -2029,6 +2101,12 @@ func (cn *PeerConn) onNeedUpdateRequests(reason update
+@@ -2029,6 +2103,12 @@ func (cn *PeerConn) onNeedUpdateRequests(reason update
  // Sets a reason to update requests, and if there wasn't already one, handle it.
  func (cn *PeerConn) onNeedUpdateRequests(reason updateRequestReason) {
  	if cn.needRequestUpdate != "" {
@@ -2287,7 +2298,7 @@
  		return
  	}
  	cn.needRequestUpdate = reason
-@@ -2036,16 +2114,59 @@ func (cn *PeerConn) onNeedUpdateRequests(reason update
+@@ -2036,16 +2116,59 @@ func (cn *PeerConn) onNeedUpdateRequests(reason update
  	cn.locker().DeferUniqueUnaryFunc(cn, cn.handleOnNeedUpdateRequests)
  }
  
@@ -2351,7 +2362,7 @@
  	}
  	c.decExpectedChunkReceive(r)
  	return true
-@@ -2068,6 +2189,13 @@ func (c *PeerConn) deleteRequest(r RequestIndex) bool 
+@@ -2068,6 +2191,13 @@ func (c *PeerConn) deleteRequest(r RequestIndex) bool 
  	if !c.requestState.Requests.CheckedRemove(r) {
  		return false
  	}
@@ -2365,7 +2376,7 @@
  	for _, f := range c.callbacks.DeletedRequest {
  		f(PeerRequestEvent{c.peerPtr(), c.t.requestIndexToRequest(r)})
  	}
-@@ -2148,11 +2276,23 @@ func (c *PeerConn) checkReceivedChunk(req RequestIndex
+@@ -2148,11 +2278,23 @@ func (c *PeerConn) checkReceivedChunk(req RequestIndex
  		// Request has been satisfied.
  		if c.deleteRequest(req) || c.requestState.Cancelled.CheckedRemove(req) {
  			intended = true
@@ -4144,13 +4155,14 @@
 +}
 --- /dev/null
 +++ b/vendor/anacrolix-torrent/strata_streaming.go
-@@ -0,0 +1,804 @@
+@@ -0,0 +1,936 @@
 +package torrent
 +
 +import (
 +	"context"
 +	"errors"
 +	"io"
++	"math/bits"
 +	"net"
 +	"net/netip"
 +	"sort"
@@ -4161,6 +4173,8 @@
 +	"github.com/anacrolix/log"
 +	"golang.org/x/time/rate"
 +
++	pp "github.com/anacrolix/torrent/peer_protocol"
++	utHolepunch "github.com/anacrolix/torrent/peer_protocol/ut-holepunch"
 +	"github.com/anacrolix/torrent/tracker"
 +	trHttp "github.com/anacrolix/torrent/tracker/http"
 +	typedRoaring "github.com/anacrolix/torrent/typed-roaring"
@@ -4949,6 +4963,135 @@
 +		}
 +	}()
 +}
++
++const (
++	holepunchRelayCooldown      = 5 * time.Minute
++	holepunchNoSupportTTL       = 30 * time.Minute
++	holepunchMaxRelaysPerTarget = 2
++	holepunchRelayCooldownCap   = 256
++	holepunchNoSupportCap       = 512
++)
++
++func normalizeHolepunchErrCode(ec utHolepunch.ErrCode) utHolepunch.ErrCode {
++	if ec == 0 || (ec >= utHolepunch.NoSuchPeer && ec <= utHolepunch.NoSelf) {
++		return ec
++	}
++	swapped := utHolepunch.ErrCode(bits.ReverseBytes32(uint32(ec)))
++	if swapped >= utHolepunch.NoSuchPeer && swapped <= utHolepunch.NoSelf {
++		return swapped
++	}
++	return ec
++}
++
++func pruneAddrPortExpiries(m map[netip.AddrPort]time.Time, now time.Time, capLimit int) {
++	if len(m) < capLimit {
++		return
++	}
++	for k, until := range m {
++		if !now.Before(until) {
++			delete(m, k)
++		}
++	}
++	for k := range m {
++		if len(m) < capLimit {
++			break
++		}
++		delete(m, k)
++	}
++}
++
++func (t *Torrent) recordHolepunchErrorLocked(sender *PeerConn, addrPort netip.AddrPort, errCode utHolepunch.ErrCode, now time.Time) {
++	if sender != nil {
++		if sender.holepunchCooldown == nil {
++			sender.holepunchCooldown = make(map[netip.AddrPort]time.Time)
++		}
++		pruneAddrPortExpiries(sender.holepunchCooldown, now, holepunchRelayCooldownCap)
++		sender.holepunchCooldown[addrPort] = now.Add(holepunchRelayCooldown)
++		switch errCode {
++		case utHolepunch.NotConnected, utHolepunch.NoSuchPeer, utHolepunch.NoSelf:
++			delete(sender.pex.remoteLiveConns, addrPort)
++		}
++	}
++	if errCode == utHolepunch.NoSupport {
++		if t.holepunchNoSupport == nil {
++			t.holepunchNoSupport = make(map[netip.AddrPort]time.Time)
++		}
++		pruneAddrPortExpiries(t.holepunchNoSupport, now, holepunchNoSupportCap)
++		t.holepunchNoSupport[addrPort] = now.Add(holepunchNoSupportTTL)
++	}
++}
++
++func (t *Torrent) isHolepunchNoSupportLocked(addrPort netip.AddrPort, now time.Time) bool {
++	until, ok := t.holepunchNoSupport[addrPort]
++	if !ok {
++		return false
++	}
++	if now.Before(until) {
++		return true
++	}
++	delete(t.holepunchNoSupport, addrPort)
++	return false
++}
++
++func (t *Torrent) trySendHolepunchRendezvousLocked(addrPort netip.AddrPort, now time.Time) error {
++	if t.isHolepunchNoSupportLocked(addrPort, now) {
++		return errors.New("target does not support holepunch")
++	}
++	type relayCandidate struct {
++		pc       *PeerConn
++		priority int
++		addr     string
++	}
++	var candidates []relayCandidate
++	for pc := range t.conns {
++		if !pc.supportsExtension(utHolepunch.ExtensionName) || !pc.supportsExtension(pp.ExtensionNamePex) {
++			continue
++		}
++		flags, ok := pc.pex.remoteLiveConns[addrPort]
++		if !ok {
++			continue
++		}
++		if until, cooled := pc.holepunchCooldown[addrPort]; cooled {
++			if now.Before(until) {
++				continue
++			}
++			delete(pc.holepunchCooldown, addrPort)
++		}
++		priority := 0
++		if flags.Ok && flags.Value.Get(pp.PexHolepunchSupport) {
++			priority += 2
++		}
++		if pc.utp() {
++			priority++
++		}
++		candidates = append(candidates, relayCandidate{
++			pc:       pc,
++			priority: priority,
++			addr:     pc.RemoteAddr.String(),
++		})
++	}
++	if len(candidates) == 0 {
++		return errors.New("no eligible relays")
++	}
++	sort.Slice(candidates, func(i, j int) bool {
++		if candidates[i].priority != candidates[j].priority {
++			return candidates[i].priority > candidates[j].priority
++		}
++		return candidates[i].addr < candidates[j].addr
++	})
++	limit := min(len(candidates), holepunchMaxRelaysPerTarget)
++	for _, cand := range candidates[:limit] {
++		pc := cand.pc
++		if pc.holepunchCooldown == nil {
++			pc.holepunchCooldown = make(map[netip.AddrPort]time.Time)
++		}
++		pruneAddrPortExpiries(pc.holepunchCooldown, now, holepunchRelayCooldownCap)
++		pc.holepunchCooldown[addrPort] = now.Add(holepunchRelayCooldown)
++		t.logger.Levelf(log.Debug, "sent ut_holepunch rendezvous message to %v for %v", pc, addrPort)
++		sendUtHolepunchMsg(pc, utHolepunch.Rendezvous, addrPort, 0)
++	}
++	return nil
++}
 --- a/vendor/anacrolix-torrent/t.go
 +++ b/vendor/anacrolix-torrent/t.go
 @@ -104,12 +104,13 @@ func (t *Torrent) Drop() {
@@ -4979,10 +5122,11 @@
  	"text/tabwriter"
  	"time"
  	"unique"
-@@ -97,6 +98,58 @@ type Torrent struct {
+@@ -96,6 +97,62 @@ type Torrent struct {
+ 	infoHashV2 g.Option[infohash_v2.T]
  
  	pieces []pieceState
- 
++
 +	// swarmStartedAt records when streaming deadlines or elevated piece priorities were first set,
 +	// used to calculate the swarm cold-start grace period.
 +	swarmStartedAt time.Time
@@ -4993,6 +5137,10 @@
 +	// unregisteredTrackers caches per-torrent "Torrent not registered" rejections without penalizing
 +	// the tracker for other torrents. Guarded by t.cl.announceCooldownMu.
 +	unregisteredTrackers map[string]time.Time
++
++	// holepunchNoSupport caches targets that reported ut_holepunch NoSupport.
++	// Guarded by t.cl.lock().
++	holepunchNoSupport map[netip.AddrPort]time.Time
 +
 +	// chunkLatencySamples tracks rolling response-time samples per chunk size, used to compute
 +	// a p95 threshold for tail-hedging urgent pieces (see chunkP95/recordLatency). Fixed-size ring buffer per size.
@@ -5034,11 +5182,10 @@
 +
 +	// parolePieces tracks pieces currently isolated to a single peer after repeated multi-dirtier hash failures.
 +	parolePieces map[pieceIndex]struct{}
-+
+ 
  	// The order pieces are requested if there's no stronger reason like availability or priority.
  	pieceRequestOrder []int
- 	// Values are the piece indices that changed.Ø
-@@ -456,6 +509,18 @@ func (t *Torrent) makePieces() {
+@@ -456,6 +513,18 @@ func (t *Torrent) makePieces() {
  	for i := range t.pieces {
  		beginFile = pieceFirstFileIndex(t.piece(i).torrentBeginOffset(), files, beginFile)
  		t.pieces[i].beginFile = int32(beginFile)
@@ -5057,7 +5204,7 @@
  	}
  }
  
-@@ -1227,6 +1292,10 @@ func (t *Torrent) close(wg *sync.WaitGroup) {
+@@ -1227,6 +1296,10 @@ func (t *Torrent) close(wg *sync.WaitGroup) {
  	t.deferUpdateRegularTrackerAnnouncing()
  	t.closedCtxCancel(errTorrentClosed)
  	t.getInfoCtxCancel(errTorrentClosed)
@@ -5068,7 +5215,7 @@
  	for _, f := range t.onClose {
  		f()
  	}
-@@ -1730,9 +1799,13 @@ func (t *Torrent) updatePiecePriority(piece pieceIndex
+@@ -1730,9 +1803,13 @@ func (t *Torrent) updatePiecePriority(piece pieceIndex
  }
  
  func (t *Torrent) updatePiecePriority(piece pieceIndex, reason updateRequestReason) {
@@ -5085,7 +5232,7 @@
  	}
  }
  
-@@ -1873,6 +1946,11 @@ func (t *Torrent) openNewConns() (initiated int) {
+@@ -1873,6 +1950,11 @@ func (t *Torrent) openNewConns() (initiated int) {
  		}
  		p := t.peers.PopMax()
  		numPeers--
@@ -5097,7 +5244,7 @@
  		if numPeers == t.cl.config.TorrentPeersLowWater {
  			t.deferUpdateRegularTrackerAnnouncing()
  		}
-@@ -1915,6 +1993,9 @@ func (t *Torrent) setCachedPieceCompletionFromStorage(
+@@ -1915,6 +1997,9 @@ func (t *Torrent) setCachedPieceCompletionFromStorage(
  	if uncached.Err != nil {
  		t.slogger().Error("error getting piece completion", "err", uncached.Err)
  		t.disallowDataDownloadLocked()
@@ -5107,7 +5254,7 @@
  	}
  	return t.setCachedPieceCompletion(piece, g.OptionFromTuple(uncached.Complete, uncached.Ok))
  }
-@@ -2132,6 +2213,8 @@ func (t *Torrent) deletePeerConn(c *PeerConn) (ret boo
+@@ -2132,6 +2217,8 @@ func (t *Torrent) deletePeerConn(c *PeerConn) (ret boo
  	}
  	torrent.Add("deleted connections", 1)
  	c.deleteAllRequests("Torrent.deletePeerConn")
@@ -5116,17 +5263,17 @@
  	if len(t.conns) == 0 {
  		panicif.NotZero(len(t.requestState))
  	}
-@@ -2706,9 +2789,6 @@ func (t *Torrent) newConnsAllowed() bool {
- 	if t.closed.IsSet() {
+@@ -2704,9 +2791,6 @@ func (t *Torrent) newConnsAllowed() bool {
  		return false
  	}
--	if rl := t.cl.config.DownloadRateLimiter; rl != nil && rl.Tokens() <= 0 {
+ 	if t.closed.IsSet() {
 -		return false
 -	}
- 	if t.needData() {
- 		return true
+-	if rl := t.cl.config.DownloadRateLimiter; rl != nil && rl.Tokens() <= 0 {
+ 		return false
  	}
-@@ -2808,6 +2888,8 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
+ 	if t.needData() {
+@@ -2808,6 +2892,8 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
  	}()
  
  	if passed {
@@ -5135,7 +5282,7 @@
  		t.incrementPiecesDirtiedStats(p, (*ConnStats).incrementPiecesDirtiedGood)
  		t.clearPieceTouchers(piece)
  		// Piece.Storage reads piece state (notably the v2 hash, which Piece.setV2Hash can write
-@@ -2827,10 +2909,14 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
+@@ -2827,10 +2913,14 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
  		t.pendAllChunkSpecs(piece)
  		t.setPieceCompletion(piece, g.Some(true))
  	} else {
@@ -5150,7 +5297,7 @@
  
  			bannableTouchers := make([]*Peer, 0, len(s.dirtiers))
  			for c := range s.dirtiers {
-@@ -2858,6 +2944,9 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
+@@ -2858,6 +2948,9 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
  				c := bannableTouchers[0]
  				if len(bannableTouchers) != 1 {
  					t.logger.Levelf(log.Debug, "would have banned %v for touching piece %v after failed piece check", c.remoteIp(), piece)
@@ -5160,7 +5307,7 @@
  				} else {
  					// Turns out it's still useful to ban peers like this because if there's only a
  					// single peer for a piece, and we never progress that piece to completion, we
-@@ -2868,11 +2957,20 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
+@@ -2868,11 +2961,20 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
  						"piece", piece,
  						"peer", c)
  					c.providedBadData()
@@ -5182,7 +5329,7 @@
  		// This pattern is copied from MarkComplete above. Note the pattern.
  		storagePiece := p.Storage()
  		t.cl.unlock()
-@@ -2885,6 +2983,9 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
+@@ -2885,6 +2987,9 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
  		if t.closed.IsSet() {
  			return
  		}
@@ -5192,7 +5339,7 @@
  		t.onIncompletePiece(piece)
  		// Set it directly without querying storage again. It makes no difference if the lock is
  		// held since it can be clobbered right after again anyway. This comes after inCompletePiece
-@@ -3050,7 +3151,13 @@ func (t *Torrent) finishHash(index pieceIndex) {
+@@ -3050,7 +3155,13 @@ func (t *Torrent) finishHash(index pieceIndex) {
  		if len(failedPeers) > 0 {
  			for peer := range failedPeers {
  				t.cl.banPeerIP(peer.AsSlice())
@@ -5207,7 +5354,7 @@
  			}
  			t.dropBannedPeers()
  		}
-@@ -3403,7 +3510,8 @@ func (t *Torrent) addWebSeed(url string, opts ...AddWe
+@@ -3403,7 +3514,8 @@ func (t *Torrent) addWebSeed(url string, opts ...AddWe
  	ws.client.ResponseBodyWrapper = func(r io.Reader, interrupt func()) io.Reader {
  		// Make sure to rate limit *after* idle timing.
  		r = newIdleTimeoutReader(r, 30*time.Second, interrupt)
@@ -5217,15 +5364,46 @@
  	}
  	g.MakeMapWithCap(&ws.activeRequests, ws.client.MaxRequests)
  	ws.locker = t.cl.locker()
-@@ -3740,6 +3848,7 @@ func (t *Torrent) handleReceivedUtHolepunchMsg(msg utH
+@@ -3739,8 +3851,11 @@ func (t *Torrent) handleReceivedUtHolepunchMsg(msg utH
+ 		initiateConn(opts, true)
  		return nil
  	case utHolepunch.Error:
++		normCode := normalizeHolepunchErrCode(msg.ErrCode)
  		torrent.Add("holepunch error messages received", 1)
-+		torrent.Add(fmt.Sprintf("holepunch error code %d", msg.ErrCode), 1)
- 		t.logger.Levelf(log.Debug, "received ut_holepunch error message from %v: %v", sender, msg.ErrCode)
+-		t.logger.Levelf(log.Debug, "received ut_holepunch error message from %v: %v", sender, msg.ErrCode)
++		torrent.Add(fmt.Sprintf("holepunch error code %d", normCode), 1)
++		t.recordHolepunchErrorLocked(sender, msg.AddrPort, normCode, time.Now())
++		t.logger.Levelf(log.Debug, "received ut_holepunch error message from %v: %v (raw %d)", sender, normCode, msg.ErrCode)
  		return nil
  	default:
-@@ -4068,3 +4177,4 @@ func (t *Torrent) progressUnitFloat() float64 {
+ 		return fmt.Errorf("unhandled msg type %v", msg.MsgType)
+@@ -3760,24 +3875,7 @@ func (t *Torrent) trySendHolepunchRendezvous(addrPort 
+ }
+ 
+ func (t *Torrent) trySendHolepunchRendezvous(addrPort netip.AddrPort) error {
+-	rzsSent := 0
+-	for pc := range t.conns {
+-		if !pc.supportsExtension(utHolepunch.ExtensionName) {
+-			continue
+-		}
+-		if pc.supportsExtension(pp.ExtensionNamePex) {
+-			if !g.MapContains(pc.pex.remoteLiveConns, addrPort) {
+-				continue
+-			}
+-		}
+-		t.logger.Levelf(log.Debug, "sent ut_holepunch rendezvous message to %v for %v", pc, addrPort)
+-		sendUtHolepunchMsg(pc, utHolepunch.Rendezvous, addrPort, 0)
+-		rzsSent++
+-	}
+-	if rzsSent == 0 {
+-		return errors.New("no eligible relays")
+-	}
+-	return nil
++	return t.trySendHolepunchRendezvousLocked(addrPort, time.Now())
+ }
+ 
+ func (t *Torrent) getDialTimeoutUnlocked() time.Duration {
+@@ -4068,3 +4166,4 @@ func (t *Torrent) progressUnitFloat() float64 {
  	}
  	return 1 - float64(t.bytesMissingLocked())/float64(t.info.TotalLength())
  }

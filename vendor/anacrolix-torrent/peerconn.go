@@ -109,7 +109,9 @@ type PeerConn struct {
 
 	requestState requestStrategy.PeerRequestState
 
-	outstandingHolepunchingRendezvous map[netip.AddrPort]struct{}
+	// Tracks recent ut_holepunch rendezvous attempts/errors per target on this relay.
+	// Guarded by t.cl.lock().
+	holepunchCooldown map[netip.AddrPort]time.Time
 
 	// Hash requests sent to the peer. If there's an issue we probably don't want to reissue these,
 	// because I haven't implemented it smart enough yet.

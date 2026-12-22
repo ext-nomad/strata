@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math/bits"
 	"net"
 	"net/netip"
 	"sort"
@@ -14,6 +15,8 @@ import (
 	"github.com/anacrolix/log"
 	"golang.org/x/time/rate"
 
+	pp "github.com/anacrolix/torrent/peer_protocol"
+	utHolepunch "github.com/anacrolix/torrent/peer_protocol/ut-holepunch"
 	"github.com/anacrolix/torrent/tracker"
 	trHttp "github.com/anacrolix/torrent/tracker/http"
 	typedRoaring "github.com/anacrolix/torrent/typed-roaring"
@@ -801,4 +804,133 @@ func (t *Torrent) AnnounceTracked(onDone func(peers, errs, total int, failures [
 			onDone(len(seenPeers), errs, len(trackers), failures)
 		}
 	}()
+}
+
+const (
+	holepunchRelayCooldown      = 5 * time.Minute
+	holepunchNoSupportTTL       = 30 * time.Minute
+	holepunchMaxRelaysPerTarget = 2
+	holepunchRelayCooldownCap   = 256
+	holepunchNoSupportCap       = 512
+)
+
+func normalizeHolepunchErrCode(ec utHolepunch.ErrCode) utHolepunch.ErrCode {
+	if ec == 0 || (ec >= utHolepunch.NoSuchPeer && ec <= utHolepunch.NoSelf) {
+		return ec
+	}
+	swapped := utHolepunch.ErrCode(bits.ReverseBytes32(uint32(ec)))
+	if swapped >= utHolepunch.NoSuchPeer && swapped <= utHolepunch.NoSelf {
+		return swapped
+	}
+	return ec
+}
+
+func pruneAddrPortExpiries(m map[netip.AddrPort]time.Time, now time.Time, capLimit int) {
+	if len(m) < capLimit {
+		return
+	}
+	for k, until := range m {
+		if !now.Before(until) {
+			delete(m, k)
+		}
+	}
+	for k := range m {
+		if len(m) < capLimit {
+			break
+		}
+		delete(m, k)
+	}
+}
+
+func (t *Torrent) recordHolepunchErrorLocked(sender *PeerConn, addrPort netip.AddrPort, errCode utHolepunch.ErrCode, now time.Time) {
+	if sender != nil {
+		if sender.holepunchCooldown == nil {
+			sender.holepunchCooldown = make(map[netip.AddrPort]time.Time)
+		}
+		pruneAddrPortExpiries(sender.holepunchCooldown, now, holepunchRelayCooldownCap)
+		sender.holepunchCooldown[addrPort] = now.Add(holepunchRelayCooldown)
+		switch errCode {
+		case utHolepunch.NotConnected, utHolepunch.NoSuchPeer, utHolepunch.NoSelf:
+			delete(sender.pex.remoteLiveConns, addrPort)
+		}
+	}
+	if errCode == utHolepunch.NoSupport {
+		if t.holepunchNoSupport == nil {
+			t.holepunchNoSupport = make(map[netip.AddrPort]time.Time)
+		}
+		pruneAddrPortExpiries(t.holepunchNoSupport, now, holepunchNoSupportCap)
+		t.holepunchNoSupport[addrPort] = now.Add(holepunchNoSupportTTL)
+	}
+}
+
+func (t *Torrent) isHolepunchNoSupportLocked(addrPort netip.AddrPort, now time.Time) bool {
+	until, ok := t.holepunchNoSupport[addrPort]
+	if !ok {
+		return false
+	}
+	if now.Before(until) {
+		return true
+	}
+	delete(t.holepunchNoSupport, addrPort)
+	return false
+}
+
+func (t *Torrent) trySendHolepunchRendezvousLocked(addrPort netip.AddrPort, now time.Time) error {
+	if t.isHolepunchNoSupportLocked(addrPort, now) {
+		return errors.New("target does not support holepunch")
+	}
+	type relayCandidate struct {
+		pc       *PeerConn
+		priority int
+		addr     string
+	}
+	var candidates []relayCandidate
+	for pc := range t.conns {
+		if !pc.supportsExtension(utHolepunch.ExtensionName) || !pc.supportsExtension(pp.ExtensionNamePex) {
+			continue
+		}
+		flags, ok := pc.pex.remoteLiveConns[addrPort]
+		if !ok {
+			continue
+		}
+		if until, cooled := pc.holepunchCooldown[addrPort]; cooled {
+			if now.Before(until) {
+				continue
+			}
+			delete(pc.holepunchCooldown, addrPort)
+		}
+		priority := 0
+		if flags.Ok && flags.Value.Get(pp.PexHolepunchSupport) {
+			priority += 2
+		}
+		if pc.utp() {
+			priority++
+		}
+		candidates = append(candidates, relayCandidate{
+			pc:       pc,
+			priority: priority,
+			addr:     pc.RemoteAddr.String(),
+		})
+	}
+	if len(candidates) == 0 {
+		return errors.New("no eligible relays")
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].priority != candidates[j].priority {
+			return candidates[i].priority > candidates[j].priority
+		}
+		return candidates[i].addr < candidates[j].addr
+	})
+	limit := min(len(candidates), holepunchMaxRelaysPerTarget)
+	for _, cand := range candidates[:limit] {
+		pc := cand.pc
+		if pc.holepunchCooldown == nil {
+			pc.holepunchCooldown = make(map[netip.AddrPort]time.Time)
+		}
+		pruneAddrPortExpiries(pc.holepunchCooldown, now, holepunchRelayCooldownCap)
+		pc.holepunchCooldown[addrPort] = now.Add(holepunchRelayCooldown)
+		t.logger.Levelf(log.Debug, "sent ut_holepunch rendezvous message to %v for %v", pc, addrPort)
+		sendUtHolepunchMsg(pc, utHolepunch.Rendezvous, addrPort, 0)
+	}
+	return nil
 }
