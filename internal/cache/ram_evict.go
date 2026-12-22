@@ -150,11 +150,10 @@ type evictCandidate struct {
 	shard      *ramShard
 	distance   int64
 	tier       int // 0: no playhead or behind playhead (buf.End < playhead); 1: ahead of playhead (buf.Start > playhead)
-	preserved  bool
 	edgePinned bool
 }
 
-func (r *RAM) evictFurthestOverBudget(globalLimit int64, evicted map[evictionGroup]int64, preserved map[chunkKey]struct{}) {
+func (r *RAM) evictFurthestOverBudget(globalLimit int64, evicted map[evictionGroup]int64) {
 	var candidates []evictCandidate
 	for _, s := range r.shards {
 		s.mu.Lock()
@@ -167,14 +166,6 @@ func (r *RAM) evictFurthestOverBudget(globalLimit int64, evicted map[evictionGro
 			}
 			if hasPlayhead && buf.Start <= playhead && buf.End >= playhead {
 				continue
-			}
-
-			isPreserved := buf.preserveOnce
-			if buf.preserveOnce {
-				buf.preserveOnce = false
-			}
-			if !isPreserved && len(preserved) > 0 {
-				_, isPreserved = preserved[key]
 			}
 
 			var tier int
@@ -196,7 +187,6 @@ func (r *RAM) evictFurthestOverBudget(globalLimit int64, evicted map[evictionGro
 				shard:      s,
 				distance:   distance,
 				tier:       tier,
-				preserved:  isPreserved,
 				edgePinned: r.isBufferEdgePinned(key.path, buf),
 			})
 		}
@@ -206,12 +196,6 @@ func (r *RAM) evictFurthestOverBudget(globalLimit int64, evicted map[evictionGro
 	slices.SortFunc(candidates, func(a, b evictCandidate) int {
 		if a.edgePinned != b.edgePinned {
 			if !a.edgePinned {
-				return -1
-			}
-			return 1
-		}
-		if a.preserved != b.preserved {
-			if !a.preserved {
 				return -1
 			}
 			return 1
@@ -268,7 +252,6 @@ func (r *RAM) runGlobalEviction() {
 	globalLimit := r.budget.Load()
 
 	evicted := map[evictionGroup]int64{}
-	var preserved map[chunkKey]struct{}
 
 	for _, s := range r.shards {
 		s.mu.Lock()
@@ -281,10 +264,6 @@ func (r *RAM) runGlobalEviction() {
 
 			if buf.preserveOnce {
 				buf.preserveOnce = false
-				if preserved == nil {
-					preserved = make(map[chunkKey]struct{})
-				}
-				preserved[key] = struct{}{}
 				newOrder = append(newOrder, key)
 				continue
 			}
@@ -328,7 +307,7 @@ func (r *RAM) runGlobalEviction() {
 	}
 
 	if r.used.Load() > globalLimit {
-		r.evictFurthestOverBudget(globalLimit, evicted, preserved)
+		r.evictFurthestOverBudget(globalLimit, evicted)
 	}
 
 	r.reportEvictions(evicted)

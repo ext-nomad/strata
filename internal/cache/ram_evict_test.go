@@ -98,15 +98,27 @@ func TestRAM_GlobalEvictionHardCapWithTwoPlayheads(t *testing.T) {
 		t.Fatalf("expected used <= %d, got %d", budget, used)
 	}
 
-	// 2. Chunks covering current playhead (0..16MB) must be preserved for both paths
+	// 2. Chunks covering playhead (0..16MB) and immediate forward chunk 1 (16MB..32MB) must be preserved
 	if !r.Exists(pathA, 0) {
 		t.Fatalf("chunk covering playhead 0 for %s was evicted", pathA)
 	}
 	if !r.Exists(pathB, 0) {
 		t.Fatalf("chunk covering playhead 0 for %s was evicted", pathB)
 	}
+	if !r.Exists(pathA, 1*base) {
+		t.Fatalf("forward chunk 1 for %s was evicted", pathA)
+	}
+	if !r.Exists(pathB, 1*base) {
+		t.Fatalf("forward chunk 1 for %s was evicted", pathB)
+	}
 
-	// 3. Furthest chunks forward (chunk 3: 48MB..64MB) must be evicted
+	// 3. Furthest forward chunks (chunk 2: 32MB..48MB and chunk 3: 48MB..64MB) must be evicted
+	if r.Exists(pathA, 2*base) {
+		t.Fatalf("furthest chunk 2 for %s was not evicted", pathA)
+	}
+	if r.Exists(pathB, 2*base) {
+		t.Fatalf("furthest chunk 2 for %s was not evicted", pathB)
+	}
 	if r.Exists(pathA, 3*base) {
 		t.Fatalf("furthest chunk 3 for %s was not evicted", pathA)
 	}
@@ -132,7 +144,7 @@ func TestRAM_EvictFurthestOverBudget_TwoTierAndPreserveOnce(t *testing.T) {
 		}
 
 		evicted := map[evictionGroup]int64{}
-		r.evictFurthestOverBudget(37*base, evicted, nil)
+		r.evictFurthestOverBudget(37*base, evicted)
 
 		if got := r.Used(); got != 37*base {
 			t.Fatalf("Used() = %d, want %d", got, 37*base)
@@ -182,48 +194,78 @@ func TestRAM_EvictFurthestOverBudget_TwoTierAndPreserveOnce(t *testing.T) {
 		}
 	})
 
-	t.Run("PreserveOnceSurvivesRunGlobalEviction", func(t *testing.T) {
+	t.Run("PreserveOnceSurvivesPass1OtherPathEviction", func(t *testing.T) {
 		const (
-			base = int64(1 << 20)
-			path = "/movies/preserve_once.mkv"
+			base  = int64(1 << 20)
+			pathA = "/movies/active.mkv"
+			pathB = "/movies/preserved_other.mkv"
+			pathC = "/movies/evicted_other.mkv"
 		)
 		r := NewRAM(base, 3*base, nil)
-		r.SetRewindMargin(base)
-		r.SetPlayhead(path, base)
+		r.SetPlayhead(pathA, 0)
 
 		chunk := make([]byte, base)
-		// Under budget=3*base, rewindMargin=base, playhead=base: protectedWindow=[0, 2*base],
-		// so chunks 0 ([0, base-1]), 1 ([base, 2*base-1]), and 2 ([2*base, 3*base-1]) are all protected.
-		r.Put(path, 0, base-1, chunk)
-		r.Put(path, base, 2*base-1, chunk)
-		r.Put(path, 2*base, 3*base-1, chunk)
+		r.Put(pathA, 0, base-1, chunk)
+		r.Put(pathB, 0, base-1, chunk)
+		r.Put(pathC, 0, base-1, chunk)
 
-		// Lower budget to 2*base without changing rewindMargin so runGlobalEviction enters evictFurthestOverBudget.
 		r.budget.Store(2 * base)
-
-		// Mark Tier 0 chunk 0 with preserveOnce; without propagation, Tier 0 chunk 0 would be evicted before Tier 1 chunk 2.
-		k0 := r.chunkKey(path, 0)
-		sh0 := r.shardForKey(k0)
-		sh0.mu.Lock()
-		sh0.buffers[k0].preserveOnce = true
-		sh0.mu.Unlock()
+		kB := r.chunkKey(pathB, 0)
+		shB := r.shardForKey(kB)
+		shB.mu.Lock()
+		shB.buffers[kB].preserveOnce = true
+		shB.mu.Unlock()
 
 		r.runGlobalEviction()
 
 		if got := r.Used(); got != 2*base {
 			t.Fatalf("Used() = %d, want %d", got, 2*base)
 		}
-		if !r.Exists(path, 0) {
-			t.Fatalf("expected preserveOnce chunk 0 to survive first over-budget pass")
+		if !r.Exists(pathA, 0) {
+			t.Fatalf("expected active playhead chunk for %s to survive", pathA)
 		}
-		if r.Exists(path, 2*base) {
-			t.Fatalf("expected non-preserved chunk 2 to be evicted instead of preserveOnce chunk 0")
+		if !r.Exists(pathB, 0) {
+			t.Fatalf("expected preserveOnce chunk for %s to survive Pass 1 other-path eviction", pathB)
 		}
-		sh0.mu.RLock()
-		stillSet := sh0.buffers[k0].preserveOnce
-		sh0.mu.RUnlock()
+		if r.Exists(pathC, 0) {
+			t.Fatalf("expected unpreserved other-path chunk for %s to be evicted", pathC)
+		}
+		shB.mu.RLock()
+		stillSet := shB.buffers[kB].preserveOnce
+		shB.mu.RUnlock()
 		if stillSet {
-			t.Fatalf("expected preserveOnce flag on chunk 0 to be cleared after runGlobalEviction")
+			t.Fatalf("expected preserveOnce flag on %s chunk 0 to be cleared after runGlobalEviction", pathB)
+		}
+	})
+
+	t.Run("OverBudgetForwardPutDoesNotEvictCloserChunks", func(t *testing.T) {
+		const (
+			base   = int64(1 << 20)
+			budget = 4 * base
+			path   = "/movies/no_front_hole.mkv"
+		)
+		r := NewRAM(base, budget, nil)
+		r.SetPlayhead(path, 0)
+
+		chunk := make([]byte, base)
+		for i := int64(0); i < 4; i++ {
+			r.Put(path, i*base, (i+1)*base-1, chunk)
+		}
+		r.Put(path, 4*base, 5*base-1, chunk)
+
+		r.WaitEviction()
+		r.runGlobalEviction()
+
+		if got := r.Used(); got != budget {
+			t.Fatalf("Used() = %d, want %d", got, budget)
+		}
+		for i := int64(0); i < 4; i++ {
+			if !r.Exists(path, i*base) {
+				t.Fatalf("expected closer chunk %d to remain intact", i)
+			}
+		}
+		if r.Exists(path, 4*base) {
+			t.Fatalf("expected furthest over-budget chunk 4 to be evicted")
 		}
 	})
 }
