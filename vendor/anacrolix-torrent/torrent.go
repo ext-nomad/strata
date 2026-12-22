@@ -105,6 +105,10 @@ type Torrent struct {
 	// churnCooldown tracks IPs recently dropped by churnIfUseless (lacked urgent pieces), keyed by IP
 	churnCooldown map[string]churnCooldownEntry
 
+	// unregisteredTrackers caches per-torrent "Torrent not registered" rejections without penalizing
+	// the tracker for other torrents. Guarded by t.cl.announceCooldownMu.
+	unregisteredTrackers map[string]time.Time
+
 	// chunkLatencySamples tracks rolling response-time samples per chunk size, used to compute
 	// a p95 threshold for tail-hedging urgent pieces (see chunkP95/recordLatency). Fixed-size ring buffer per size.
 	chunkLatencyMu      sync.Mutex

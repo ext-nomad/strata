@@ -195,7 +195,7 @@ func TestMergeTrackerTiers_DoesNotMutateBase(t *testing.T) {
 
 	extra := [][]string{{"udp://tracker2.org:1337"}}
 
-	merged := mergeTrackerTiers(base, extra)
+	merged := mergeTrackerTiers(base, extra, false)
 
 	if len(base) != 1 {
 		t.Fatalf("base length mutated: got %d, want 1", len(base))

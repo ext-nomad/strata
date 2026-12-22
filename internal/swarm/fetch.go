@@ -527,6 +527,9 @@ func (e *Engine) ShortReadRepairCounts() (repaired, unfilled int64) {
 // EngineCounters returns the current engine streaming counters snapshot.
 func (e *Engine) EngineCounters() EngineCounters {
 	var snap EngineCounters
+	if e.client != nil {
+		snap.HolepunchConnected = e.client.Stats().NumPeersDialableOnlyAfterHolepunch
+	}
 	for _, t := range e.ListActiveTorrents() {
 		tor := t.Underlying()
 		if tor == nil {
@@ -535,11 +538,15 @@ func (e *Engine) EngineCounters() EngineCounters {
 		h := t.Hash().HexString()
 		triggers := tor.HedgeTriggerCount()
 		deadlines := tor.PieceDeadlineCount()
+		st := tor.Stats()
 
 		tc := TorrentEngineCounters{
 			Hash:           h,
 			HedgeTriggers:  triggers,
 			PieceDeadlines: deadlines,
+			ActivePeers:    st.ActivePeers,
+			Seeders:        st.ConnectedSeeders,
+			UTPPeers:       countUTPPeers(tor),
 		}
 		snap.HedgeTriggers += triggers
 		snap.PieceDeadlines += deadlines

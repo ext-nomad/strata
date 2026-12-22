@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -487,27 +488,79 @@ func waitOrStop(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+func isLocalRetrackerHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return strings.HasSuffix(h, ".local") ||
+		strings.HasSuffix(h, ".lan") ||
+		strings.HasSuffix(h, ".home") ||
+		strings.HasSuffix(h, ".internal")
+}
+
 func isLocalRetrackerURL(rawURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u == nil {
 		return false
 	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	return strings.HasSuffix(host, ".local") ||
-		strings.HasSuffix(host, ".lan") ||
-		strings.HasSuffix(host, ".home") ||
-		strings.HasSuffix(host, ".internal")
+	return isLocalRetrackerHost(u.Hostname())
+}
+
+func normalizeTrackerURL(rawURL string, allowIPv6 bool) (string, bool) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "", false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "http", "https", "udp", "udp4", "udp6", "ws", "wss":
+	default:
+		return "", false
+	}
+	if scheme == "udp6" && !allowIPv6 {
+		return "", false
+	}
+	host := u.Hostname()
+	if host == "" || isLocalRetrackerHost(host) {
+		return "", false
+	}
+	if !allowIPv6 {
+		if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+			return "", false
+		}
+	}
+	port := u.Port()
+	if scheme == "udp" || scheme == "udp4" || scheme == "udp6" {
+		if port == "" {
+			return "", false
+		}
+		p, convErr := strconv.Atoi(port)
+		if convErr != nil || p < 1 || p > 65535 {
+			return "", false
+		}
+	}
+	u.Scheme = scheme
+	hostLower := strings.ToLower(host)
+	if port != "" {
+		u.Host = net.JoinHostPort(hostLower, port)
+	} else if strings.Contains(hostLower, ":") {
+		u.Host = "[" + hostLower + "]"
+	} else {
+		u.Host = hostLower
+	}
+	for strings.HasSuffix(u.Path, "/announce/announce") {
+		u.Path = strings.TrimSuffix(u.Path, "/announce")
+	}
+	return u.String(), true
 }
 
 func parseTrackerLines(buf []byte) []string {
 	var ret []string
 	for _, s := range strings.Split(string(buf), "\n") {
-		s = strings.TrimSpace(s)
-		if isLocalRetrackerURL(s) {
-			continue
-		}
-		if strings.HasPrefix(s, "udp://") || strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "wss://") {
-			ret = append(ret, s)
+		if norm, ok := normalizeTrackerURL(s, true); ok {
+			ret = append(ret, norm)
 		}
 	}
 	return ret
@@ -518,14 +571,15 @@ func mergeTrackers(lists ...[]string) []string {
 	var ret []string
 	for _, list := range lists {
 		for _, t := range list {
-			if isLocalRetrackerURL(t) {
+			norm, ok := normalizeTrackerURL(t, true)
+			if !ok {
 				continue
 			}
-			if _, dup := seen[t]; dup {
+			if _, dup := seen[norm]; dup {
 				continue
 			}
-			seen[t] = struct{}{}
-			ret = append(ret, t)
+			seen[norm] = struct{}{}
+			ret = append(ret, norm)
 		}
 	}
 	return ret

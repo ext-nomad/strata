@@ -202,13 +202,13 @@ func (t *Tuner) runCycle() {
 
 	active.AnnounceTracked(func(peers, errs, total int, failures []string) {
 		if t.logger != nil {
-			t.logger.Printf("[DiscoveryBoost] announce completed peers=%d errs=%d total=%d failures=%s",
+			t.logger.Printf("[DiscoveryBoost] announce completed unique_peers=%d errs=%d total=%d failures=%s",
 				peers, errs, total, summarizeFailures(failures))
 		}
 	})
 	if t.logger != nil {
-		t.logger.Printf("[DiscoveryBoost] weak swarm (seeds=%d speed=%.1fMB/s threshold=%.1fMB/s) -> tracker re-announce triggered",
-			st.ConnectedSeeders, speedMBs, fileSizeGB*policy.WeakSwarmRatio)
+		t.logger.Printf("[DiscoveryBoost] weak swarm (active=%d seeds=%d utp=%d speed=%.1fMB/s threshold=%.1fMB/s) -> tracker re-announce triggered",
+			st.ActivePeers, st.ConnectedSeeders, st.UTPPeers, speedMBs, fileSizeGB*policy.WeakSwarmRatio)
 	}
 }
 

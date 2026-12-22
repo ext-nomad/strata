@@ -173,7 +173,9 @@ type TorrentStatus struct {
 // HighFreqStat provides lightweight rate and seeder telemetry without full status allocations.
 type HighFreqStat struct {
 	DownloadSpeed    float64 `json:"download_speed"`
+	ActivePeers      int     `json:"active_peers"`
 	ConnectedSeeders int     `json:"connected_seeders"`
+	UTPPeers         int     `json:"utp_peers"`
 	LoadedSize       int64   `json:"loaded_size"`
 }
 
@@ -182,11 +184,15 @@ type TorrentEngineCounters struct {
 	Hash           string `json:"hash"`
 	HedgeTriggers  int64  `json:"hedge_trigger_total"`
 	PieceDeadlines int    `json:"piece_deadline_count"`
+	ActivePeers    int    `json:"active_peers"`
+	Seeders        int    `json:"seeders"`
+	UTPPeers       int    `json:"utp_peers"`
 }
 
 // EngineCounters is the engine's streaming-counter snapshot: totals and per-torrent breakdown.
 type EngineCounters struct {
-	HedgeTriggers  int64                   `json:"hedge_trigger_total"`
-	PieceDeadlines int                     `json:"piece_deadline_count"`
-	Torrents       []TorrentEngineCounters `json:"torrents"`
+	HedgeTriggers      int64                   `json:"hedge_trigger_total"`
+	PieceDeadlines     int                     `json:"piece_deadline_count"`
+	HolepunchConnected int                     `json:"holepunch_connected_total"`
+	Torrents           []TorrentEngineCounters `json:"torrents"`
 }

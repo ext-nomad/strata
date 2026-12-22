@@ -176,8 +176,83 @@ func TestIsLocalRetrackerURLAndMergeFilter(t *testing.T) {
 		t.Fatalf("mergeTrackers = %v, want %v", merged, kept)
 	}
 
-	tiers := mergeTrackerTiers([][]string{dropped[:2]}, [][]string{dropped[2:], kept})
+	tiers := mergeTrackerTiers([][]string{dropped[:2]}, [][]string{dropped[2:], kept}, false)
 	if len(tiers) != 1 || !slices.Equal(tiers[0], kept) {
 		t.Fatalf("mergeTrackerTiers = %v, want [%v]", tiers, kept)
+	}
+}
+
+func TestNormalizeTrackerURLAndFilterTiers(t *testing.T) {
+	cases := []struct {
+		raw       string
+		allowIPv6 bool
+		want      string
+		wantOK    bool
+	}{
+		{"  HTTP://Tracker.Example.ORG:80/announce  ", false, "http://tracker.example.org:80/announce", true},
+		{"https://tracker.example.org/announce/announce", false, "https://tracker.example.org/announce", true},
+		{"udp://open.stealth.si:80/announce/announce/announce", false, "udp://open.stealth.si:80/announce", true},
+		{"udp4://tracker.example.org:6969/announce", false, "udp4://tracker.example.org:6969/announce", true},
+		{"wss://tracker.example.org:443/announce", false, "wss://tracker.example.org:443/announce", true},
+		{"ws://tracker.example.org:80/announce", false, "ws://tracker.example.org:80/announce", true},
+		{"http://bt.t-ru.org/ann?magnet", false, "http://bt.t-ru.org/ann?magnet", true},
+		{"http://example.org/announce.php?passkey=abc123", false, "http://example.org/announce.php?passkey=abc123", true},
+		{"upd://9.rarbg.to:2710", false, "", false},
+		{"upd://9.rarbg.me:2710/announce", false, "", false},
+		{"", false, "", false},
+		{"   ", false, "", false},
+		{"udp://tracker.example.org/announce", false, "", false},
+		{"udp://tracker.example.org:0/announce", false, "", false},
+		{"udp://tracker.example.org:99999/announce", false, "", false},
+		{"udp://[2001:67c:28f8:92::1111:1]:2710/announce", false, "", false},
+		{"udp://[2001:67c:28f8:92::1111:1]:2710/announce", true, "udp://[2001:67c:28f8:92::1111:1]:2710/announce", true},
+		{"http://[2a01:d0:a580:1::2]:2710/announce", false, "", false},
+		{"http://[2a01:d0:a580:1::2]:2710/announce", true, "http://[2a01:d0:a580:1::2]:2710/announce", true},
+		{"udp6://tracker.example.org:6969/announce", false, "", false},
+		{"udp6://tracker.example.org:6969/announce", true, "udp6://tracker.example.org:6969/announce", true},
+		{"http://retracker.local/announce", true, "", false},
+	}
+
+	for _, tc := range cases {
+		got, ok := normalizeTrackerURL(tc.raw, tc.allowIPv6)
+		if ok != tc.wantOK || got != tc.want {
+			t.Errorf("normalizeTrackerURL(%q, %v) = (%q, %v), want (%q, %v)",
+				tc.raw, tc.allowIPv6, got, ok, tc.want, tc.wantOK)
+		}
+	}
+
+	dirty := [][]string{
+		{
+			"upd://9.rarbg.to:2710",
+			"udp://[2001:67c:28f8:92::1111:1]:2710",
+			"udp://open.stealth.si:80/announce",
+			"udp://open.stealth.si:80/announce/announce",
+		},
+		{
+			"UDP://OPEN.STEALTH.SI:80/announce",
+			"http://bt.t-ru.org/ann?magnet",
+		},
+	}
+	gotFiltered := filterTrackerTiers(dirty, false)
+	wantFiltered := [][]string{
+		{"udp://open.stealth.si:80/announce"},
+		{"http://bt.t-ru.org/ann?magnet"},
+	}
+	if len(gotFiltered) != len(wantFiltered) {
+		t.Fatalf("filterTrackerTiers len = %d, want %d (%v)", len(gotFiltered), len(wantFiltered), gotFiltered)
+	}
+	for i := range wantFiltered {
+		if !slices.Equal(gotFiltered[i], wantFiltered[i]) {
+			t.Fatalf("filterTrackerTiers[%d] = %v, want %v", i, gotFiltered[i], wantFiltered[i])
+		}
+	}
+
+	gotMerged := mergeTrackerTiers(
+		[][]string{{"udp://open.stealth.si:80/announce"}},
+		dirty,
+		false,
+	)
+	if len(gotMerged) != 2 || !slices.Equal(gotMerged[0], []string{"udp://open.stealth.si:80/announce"}) || !slices.Equal(gotMerged[1], []string{"http://bt.t-ru.org/ann?magnet"}) {
+		t.Fatalf("mergeTrackerTiers = %v, unexpected", gotMerged)
 	}
 }

@@ -918,8 +918,21 @@ func (e *Engine) streamReadTimeout() time.Duration {
 	return minStreamReadTimeout
 }
 
+func (e *Engine) enableIPv6() bool {
+	if e == nil {
+		return false
+	}
+	e.cfgMu.RLock()
+	allow := e.cfg.EnableIPv6
+	e.cfgMu.RUnlock()
+	return allow
+}
+
 func (e *Engine) applyTrackersToLoadedTorrents(list []string) {
-	tiers := [][]string{list}
+	tiers := filterTrackerTiers([][]string{list}, e.enableIPv6())
+	if len(tiers) == 0 {
+		return
+	}
 	e.torrentsMu.RLock()
 	torrents := make([]*Torrent, 0, len(e.torrents))
 	for _, t := range e.torrents {

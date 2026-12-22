@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -612,22 +613,40 @@ func (t *Torrent) Status() TorrentStatus {
 	}
 }
 
+func countUTPPeers(tor *torrent.Torrent) int {
+	if tor == nil {
+		return 0
+	}
+	utp := 0
+	for _, pc := range tor.PeerConns() {
+		if strings.Contains(pc.Network, "udp") {
+			utp++
+		}
+	}
+	return utp
+}
+
 func (t *Torrent) StatHighFreq() HighFreqStat {
 	t.mu.Lock()
 	speed := t.downloadSpeed
 	tor := t.tor
 	t.mu.Unlock()
 
-	var seeders int
+	var active, seeders, utp int
 	var loaded int64
 	if tor != nil {
-		seeders = tor.Stats().ConnectedSeeders
+		st := tor.Stats()
+		active = st.ActivePeers
+		seeders = st.ConnectedSeeders
+		utp = countUTPPeers(tor)
 		loaded = tor.BytesCompleted()
 	}
 
 	return HighFreqStat{
 		DownloadSpeed:    speed,
+		ActivePeers:      active,
 		ConnectedSeeders: seeders,
+		UTPPeers:         utp,
 		LoadedSize:       loaded,
 	}
 }

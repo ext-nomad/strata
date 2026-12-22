@@ -40,6 +40,7 @@ func (e *Engine) AddTorrent(spec *torrent.TorrentSpec, title string) (*Torrent, 
 
 	e.cfgMu.RLock()
 	mode := e.cfg.RetrackersMode
+	allowIPv6 := e.cfg.EnableIPv6
 	e.cfgMu.RUnlock()
 
 	switch mode {
@@ -54,7 +55,7 @@ func (e *Engine) AddTorrent(spec *torrent.TorrentSpec, title string) (*Torrent, 
 	if fileTrackers := e.trackers.trackersFromFile(e.getStateDir()); len(fileTrackers) > 0 {
 		spec.Trackers = append(spec.Trackers, [][]string{fileTrackers}...)
 	}
-	spec.Trackers = filterTrackerTiers(spec.Trackers)
+	spec.Trackers = filterTrackerTiers(spec.Trackers, allowIPv6)
 
 	e.torrentsMu.RLock()
 	existing := e.torrents[hash]
@@ -83,7 +84,7 @@ func (e *Engine) AddTorrent(spec *torrent.TorrentSpec, title string) (*Torrent, 
 			if len(spec.PeerAddrs) == 0 && len(cached.TorrentSpec.PeerAddrs) > 0 {
 				spec.PeerAddrs = cached.TorrentSpec.PeerAddrs
 			}
-			spec.Trackers = mergeTrackerTiers(spec.Trackers, cached.TorrentSpec.Trackers)
+			spec.Trackers = mergeTrackerTiers(spec.Trackers, cached.TorrentSpec.Trackers, allowIPv6)
 		}
 	}
 
@@ -398,7 +399,7 @@ func (e *Engine) Wake(ctx context.Context, magnetURL string, fileIdx int) error 
 	if err != nil {
 		return fmt.Errorf("wake parse link: %w", err)
 	}
-	spec.Trackers = filterTrackerTiers(spec.Trackers)
+	spec.Trackers = filterTrackerTiers(spec.Trackers, e.enableIPv6())
 
 	hash := spec.InfoHash
 	hashHex := hash.HexString()
@@ -867,7 +868,8 @@ func (t *Torrent) mergeSpecTrackers(extra [][]string) [][]string {
 	if t.Spec != nil {
 		base = t.Spec.Trackers
 	}
-	merged := mergeTrackerTiers(base, extra)
+	allowIPv6 := t.engine != nil && t.engine.enableIPv6()
+	merged := mergeTrackerTiers(base, extra, allowIPv6)
 	newTiers := diffTrackerTiers(base, merged)
 	if len(newTiers) > 0 && t.Spec != nil {
 		specCopy := *t.Spec
@@ -877,15 +879,21 @@ func (t *Torrent) mergeSpecTrackers(extra [][]string) [][]string {
 	return newTiers
 }
 
-func filterTrackerTiers(tiers [][]string) [][]string {
+func filterTrackerTiers(tiers [][]string, allowIPv6 bool) [][]string {
+	seen := make(map[string]struct{})
 	var out [][]string
 	for _, tier := range tiers {
 		var filtered []string
 		for _, tr := range tier {
-			if tr == "" || isLocalRetrackerURL(tr) {
+			norm, ok := normalizeTrackerURL(tr, allowIPv6)
+			if !ok {
 				continue
 			}
-			filtered = append(filtered, tr)
+			if _, dup := seen[norm]; dup {
+				continue
+			}
+			seen[norm] = struct{}{}
+			filtered = append(filtered, norm)
 		}
 		if len(filtered) > 0 {
 			out = append(out, filtered)
@@ -894,18 +902,19 @@ func filterTrackerTiers(tiers [][]string) [][]string {
 	return out
 }
 
-func mergeTrackerTiers(base, extra [][]string) [][]string {
-	seen := map[string]bool{}
+func mergeTrackerTiers(base, extra [][]string, allowIPv6 bool) [][]string {
+	seen := make(map[string]bool)
 	var out [][]string
 	for _, tier := range base {
 		var clean []string
 		for _, tr := range tier {
-			if tr == "" || isLocalRetrackerURL(tr) {
+			norm, ok := normalizeTrackerURL(tr, allowIPv6)
+			if !ok {
 				continue
 			}
-			if !seen[tr] {
-				seen[tr] = true
-				clean = append(clean, tr)
+			if !seen[norm] {
+				seen[norm] = true
+				clean = append(clean, norm)
 			}
 		}
 		if len(clean) > 0 {
@@ -915,12 +924,13 @@ func mergeTrackerTiers(base, extra [][]string) [][]string {
 	var missing []string
 	for _, tier := range extra {
 		for _, tr := range tier {
-			if tr == "" || isLocalRetrackerURL(tr) {
+			norm, ok := normalizeTrackerURL(tr, allowIPv6)
+			if !ok {
 				continue
 			}
-			if !seen[tr] {
-				seen[tr] = true
-				missing = append(missing, tr)
+			if !seen[norm] {
+				seen[norm] = true
+				missing = append(missing, norm)
 			}
 		}
 	}

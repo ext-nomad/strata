@@ -3,7 +3,12 @@ package torrent
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
+	"net/netip"
+	"sort"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/anacrolix/log"
@@ -465,14 +470,29 @@ func (t *Torrent) discardPiecePartial(piece pieceIndex) {
 }
 
 const (
-	announceMaxConcurrent     = 8
+	announceMaxConcurrent     = 16
 	announcePerTrackerTimeout = 5 * time.Second
 	announceCooldownStrikes   = 2
 	announceCooldownDuration  = 30 * time.Minute
 )
 
-func isTrackerReachabilityError(err error) bool {
+var errTrackerCooledDown = errors.New("tracker cooled down")
+
+func isTorrentUnregisteredError(err error) bool {
 	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "torrent not registered") ||
+		strings.Contains(low, "unregistered torrent")
+}
+
+func isTrackerReachabilityError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || isTorrentUnregisteredError(err) {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	if strings.Contains(low, "connection id missmatch") || strings.Contains(low, "connection id mismatch") {
 		return false
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -486,7 +506,18 @@ func isTrackerReachabilityError(err error) bool {
 	if errors.As(err, &de) {
 		return true
 	}
-	return false
+	var oe *net.OpError
+	if errors.As(err, &oe) {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	return strings.Contains(low, "response from tracker: 5") ||
+		strings.Contains(low, "response from tracker: 404") ||
+		strings.Contains(low, "response from tracker: 410") ||
+		strings.Contains(low, "error decoding ") ||
+		strings.Contains(low, "unknown scheme")
 }
 
 func (cl *Client) isTrackerCooledDown(url string, now time.Time) bool {
@@ -495,6 +526,10 @@ func (cl *Client) isTrackerCooledDown(url string, now time.Time) bool {
 	}
 	cl.announceCooldownMu.Lock()
 	defer cl.announceCooldownMu.Unlock()
+	return cl.isTrackerCooledDownLocked(url, now)
+}
+
+func (cl *Client) isTrackerCooledDownLocked(url string, now time.Time) bool {
 	until, ok := cl.announceCooldown[url]
 	if !ok {
 		return false
@@ -506,17 +541,22 @@ func (cl *Client) isTrackerCooledDown(url string, now time.Time) bool {
 	return false
 }
 
-func (cl *Client) recordTrackerAnnounceResult(url string, err error, now time.Time) {
-	if cl == nil {
-		return
+func (t *Torrent) isTorrentTrackerCooledDown(url string, now time.Time) bool {
+	if t == nil || t.cl == nil {
+		return false
 	}
-	cl.announceCooldownMu.Lock()
-	defer cl.announceCooldownMu.Unlock()
-	if err == nil {
-		delete(cl.announceFails, url)
-		delete(cl.announceCooldown, url)
-		return
+	t.cl.announceCooldownMu.Lock()
+	defer t.cl.announceCooldownMu.Unlock()
+	if until, ok := t.unregisteredTrackers[url]; ok {
+		if now.Before(until) {
+			return true
+		}
+		delete(t.unregisteredTrackers, url)
 	}
+	return t.cl.isTrackerCooledDownLocked(url, now)
+}
+
+func (cl *Client) recordTrackerReachabilityLocked(url string, err error, now time.Time) {
 	if !isTrackerReachabilityError(err) {
 		if !errors.Is(err, context.Canceled) {
 			delete(cl.announceFails, url)
@@ -536,6 +576,42 @@ func (cl *Client) recordTrackerAnnounceResult(url string, err error, now time.Ti
 	}
 }
 
+func (cl *Client) recordTrackerAnnounceResult(url string, err error, now time.Time) {
+	if cl == nil {
+		return
+	}
+	cl.announceCooldownMu.Lock()
+	defer cl.announceCooldownMu.Unlock()
+	if err == nil {
+		delete(cl.announceFails, url)
+		delete(cl.announceCooldown, url)
+		return
+	}
+	cl.recordTrackerReachabilityLocked(url, err, now)
+}
+
+func (t *Torrent) recordTrackerAnnounceResult(url string, err error, now time.Time) {
+	if t == nil || t.cl == nil {
+		return
+	}
+	t.cl.announceCooldownMu.Lock()
+	defer t.cl.announceCooldownMu.Unlock()
+	if err == nil {
+		delete(t.unregisteredTrackers, url)
+		delete(t.cl.announceFails, url)
+		delete(t.cl.announceCooldown, url)
+		return
+	}
+	if isTorrentUnregisteredError(err) {
+		if t.unregisteredTrackers == nil {
+			t.unregisteredTrackers = make(map[string]time.Time)
+		}
+		t.unregisteredTrackers[url] = now.Add(announceCooldownDuration)
+		return
+	}
+	t.cl.recordTrackerReachabilityLocked(url, err, now)
+}
+
 func (t *Torrent) AnnounceTracked(onDone func(peers, errs, total int, failures []string)) {
 	t.cl.lock()
 	if t.closed.IsSet() {
@@ -546,18 +622,31 @@ func (t *Torrent) AnnounceTracked(onDone func(peers, errs, total int, failures [
 		return
 	}
 	type trackerToAnnounce struct {
-		key torrentTrackerAnnouncerKey
-		url string
-		tc  tracker.Client
+		key   torrentTrackerAnnouncerKey
+		url   string
+		tc    tracker.Client
+		tier  int
+		score int
 	}
 	var candidates []trackerToAnnounce
 	if t.cl.regularTrackerAnnounceDispatcher.trackerClients != nil {
-		for key := range t.regularTrackerAnnounceState {
+		for key, state := range t.regularTrackerAnnounceState {
 			if clientHolder, ok := t.cl.regularTrackerAnnounceDispatcher.trackerClients[key.url]; ok && clientHolder.client != nil {
+				tier := 1
+				score := 0
+				if state != nil && !state.lastOk.Completed.IsZero() && state.consecutiveFailures == 0 {
+					tier = 0
+					score = -state.lastOk.NumPeers
+				} else if state != nil && !state.lastAttemptCompleted.IsZero() {
+					tier = 2
+					score = state.consecutiveFailures
+				}
 				candidates = append(candidates, trackerToAnnounce{
-					key: key,
-					url: string(key.url),
-					tc:  clientHolder.client,
+					key:   key,
+					url:   string(key.url),
+					tc:    clientHolder.client,
+					tier:  tier,
+					score: score,
 				})
 			}
 		}
@@ -567,7 +656,7 @@ func (t *Torrent) AnnounceTracked(onDone func(peers, errs, total int, failures [
 	now := time.Now()
 	trackers := make([]trackerToAnnounce, 0, len(candidates))
 	for _, tr := range candidates {
-		if t.cl.isTrackerCooledDown(tr.url, now) {
+		if t.isTorrentTrackerCooledDown(tr.url, now) {
 			continue
 		}
 		trackers = append(trackers, tr)
@@ -578,6 +667,15 @@ func (t *Torrent) AnnounceTracked(onDone func(peers, errs, total int, failures [
 		}
 		return
 	}
+	sort.Slice(trackers, func(i, j int) bool {
+		if trackers[i].tier != trackers[j].tier {
+			return trackers[i].tier < trackers[j].tier
+		}
+		if trackers[i].score != trackers[j].score {
+			return trackers[i].score < trackers[j].score
+		}
+		return trackers[i].url < trackers[j].url
+	})
 
 	go func() {
 		type trackedResult struct {
@@ -595,63 +693,81 @@ func (t *Torrent) AnnounceTracked(onDone func(peers, errs, total int, failures [
 		ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
 		defer cancel()
 
-		sem := make(chan struct{}, announceMaxConcurrent)
-		results := make(chan trackedResult, len(trackers))
+		jobs := make(chan trackerToAnnounce, len(trackers))
 		for _, tr := range trackers {
-			go func(tr trackerToAnnounce) {
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-ctx.Done():
-					results <- trackedResult{
-						url: tr.url,
-						err: ctx.Err(),
-						key: tr.key,
-					}
-					return
-				}
-
-				t.cl.lock()
-				if t.closed.IsSet() {
-					t.cl.unlock()
-					results <- trackedResult{
-						url: tr.url,
-						err: errTorrentClosed,
-						key: tr.key,
-					}
-					return
-				}
-				req := t.announceRequest(tracker.None, tr.key.ShortInfohash)
-				opts := t.cl.regularTrackerAnnounceDispatcher.getAnnounceOpts()
-				t.cl.unlock()
-
-				reqCtx, reqCancel := context.WithTimeout(ctx, announcePerTrackerTimeout)
-				resp, err := tr.tc.Announce(reqCtx, req, opts)
-				reqCancel()
-
-				if parentCtx.Err() == nil && !t.closed.IsSet() {
-					t.cl.recordTrackerAnnounceResult(tr.url, err, time.Now())
-				}
-
-				var peers []tracker.Peer
-				if err == nil {
-					peers = resp.Peers
-				}
-				results <- trackedResult{
-					url:   tr.url,
-					peers: peers,
-					err:   err,
-					key:   tr.key,
-					req:   req,
-					opts:  opts,
-				}
-			}(tr)
+			jobs <- tr
 		}
-		var totalPeers, errs int
+		close(jobs)
+
+		results := make(chan trackedResult, len(trackers))
+		workers := min(announceMaxConcurrent, len(trackers))
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for tr := range jobs {
+					if ctx.Err() != nil {
+						results <- trackedResult{
+							url: tr.url,
+							err: ctx.Err(),
+							key: tr.key,
+						}
+						continue
+					}
+
+					t.cl.lock()
+					if t.closed.IsSet() {
+						t.cl.unlock()
+						results <- trackedResult{
+							url: tr.url,
+							err: errTorrentClosed,
+							key: tr.key,
+						}
+						continue
+					}
+					req := t.announceRequest(tracker.None, tr.key.ShortInfohash)
+					opts := t.cl.regularTrackerAnnounceDispatcher.getAnnounceOpts()
+					t.cl.unlock()
+
+					reqCtx, reqCancel := context.WithTimeout(ctx, announcePerTrackerTimeout)
+					resp, err := tr.tc.Announce(reqCtx, req, opts)
+					reqCancel()
+
+					if parentCtx.Err() == nil && !t.closed.IsSet() {
+						t.recordTrackerAnnounceResult(tr.url, err, time.Now())
+					}
+
+					var peers []tracker.Peer
+					if err == nil {
+						peers = resp.Peers
+					}
+					results <- trackedResult{
+						url:   tr.url,
+						peers: peers,
+						err:   err,
+						key:   tr.key,
+						req:   req,
+						opts:  opts,
+					}
+				}
+			}()
+		}
+
+		type peerKey struct {
+			ip   netip.Addr
+			port uint16
+		}
+		seenPeers := make(map[peerKey]struct{})
+		var errs int
 		var failures []string
 		for range trackers {
 			r := <-results
-			totalPeers += len(r.peers)
+			for _, p := range r.peers {
+				if addr, ok := netip.AddrFromSlice(p.IP); ok && p.Port > 0 && p.Port <= 65535 {
+					seenPeers[peerKey{ip: addr.Unmap(), port: uint16(p.Port)}] = struct{}{}
+				}
+			}
 			if r.err != nil {
 				errs++
 				failures = append(failures, r.url+": "+r.err.Error())
@@ -680,8 +796,9 @@ func (t *Torrent) AnnounceTracked(onDone func(peers, errs, total int, failures [
 			}
 			t.cl.unlock()
 		}
+		wg.Wait()
 		if onDone != nil {
-			onDone(totalPeers, errs, len(trackers), failures)
+			onDone(len(seenPeers), errs, len(trackers), failures)
 		}
 	}()
 }

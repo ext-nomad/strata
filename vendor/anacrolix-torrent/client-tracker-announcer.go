@@ -709,6 +709,16 @@ func (me *regularTrackerAnnounceDispatcher) singleAnnounce(
 ) {
 	// A logger that includes the nice torrent group so we know what the announce is for.
 	logger = logger.With(t.slogGroup())
+	if event != tracker.Stopped && t.isTorrentTrackerCooledDown(string(key.url), time.Now()) {
+		now := time.Now()
+		logger.Debug("skipping cooled-down tracker announce")
+		me.updateAnnounceState(key, func(state *announceState) {
+			state.Err = errTrackerCooledDown
+			state.lastAttemptCompleted = now
+			state.consecutiveFailures++
+		})
+		return
+	}
 	req := t.announceRequest(event, key.ShortInfohash)
 	// Taken under the lock, since adding a tracker adds to trackerClients.
 	tc := me.trackerClients[key.url].client
@@ -718,6 +728,7 @@ func (me *regularTrackerAnnounceDispatcher) singleAnnounce(
 	logger.Debug("announcing", "req", req)
 	resp, err := tc.Announce(ctx, req, me.getAnnounceOpts())
 	now := time.Now()
+	t.recordTrackerAnnounceResult(string(key.url), err, now)
 	{
 		level := slog.LevelDebug
 		if err != nil {

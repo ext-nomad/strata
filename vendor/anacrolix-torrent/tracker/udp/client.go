@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/anacrolix/dht/v2/krpc"
@@ -37,7 +39,12 @@ func (cl *Client) Announce(
 	peers AnnounceResponsePeers,
 	err error,
 ) {
-	respBody, addr, err := cl.request(ctx, ActionAnnounce, append(mustMarshal(req), opts.Encode()...))
+	body := append(mustMarshal(req), opts.Encode()...)
+	respBody, addr, err := cl.request(ctx, ActionAnnounce, body)
+	if err != nil && ctx.Err() == nil && isConnectionIdMismatchError(err) {
+		// cl.request already invalidated cl.connIdIssued; retry once with a fresh connect round-trip.
+		respBody, addr, err = cl.request(ctx, ActionAnnounce, body)
+	}
 	if err != nil {
 		return
 	}
@@ -192,6 +199,21 @@ func (cl *Client) requestWriter(
 }
 
 const ConnectionIdMissmatchNul = "Connection ID missmatch.\x00"
+
+func isConnectionIdMismatchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var er ErrorResponse
+	if errors.As(err, &er) {
+		msg := strings.ToLower(strings.TrimRight(er.Message, "\x00."))
+		if msg == "connection id missmatch" || msg == "connection id mismatch" {
+			return true
+		}
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "connection id missmatch") || strings.Contains(low, "connection id mismatch")
+}
 
 type ErrorResponse struct {
 	Message string
