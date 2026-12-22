@@ -360,3 +360,60 @@ func TestAnnounceTracked_DedupCooldownsAndPriority(t *testing.T) {
 		t.Fatalf("err521 was hit on T2 despite global cooldown: before=%d after=%d", err521Before, err521Hits.Load())
 	}
 }
+
+func TestClientMappedUDPPort_AnnouncedToTracker(t *testing.T) {
+	portCh := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case portCh <- r.URL.Query().Get("port"):
+		default:
+		}
+		_, _ = w.Write([]byte("d8:intervali60e5:peers0:e"))
+	}))
+	defer srv.Close()
+
+	cfg := torrent.NewDefaultClientConfig()
+	cfg.NoDHT = true
+	cfg.DisableIPv6 = true
+	cfg.ListenPort = 0
+	cfg.DisableTCP = true
+	cfg.DisableUTP = true
+	cfg.ListenHost = func(string) string { return "127.0.0.1" }
+	cfg.DataDir = t.TempDir()
+
+	cl, err := torrent.NewClient(cfg)
+	if err != nil {
+		t.Fatalf("torrent.NewClient: %v", err)
+	}
+	defer cl.Close()
+
+	cl.SetMappedUDPPort(41560)
+	if got := cl.MappedUDPPort(); got != 41560 {
+		t.Fatalf("MappedUDPPort = %d, want 41560", got)
+	}
+
+	ih := metainfo.Hash{30, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}
+	spec := &torrent.TorrentSpec{
+		Trackers: [][]string{{srv.URL}},
+	}
+	spec.InfoHash = ih
+	tor, _, err := cl.AddTorrentSpec(spec)
+	if err != nil {
+		t.Fatalf("AddTorrentSpec: %v", err)
+	}
+	defer tor.Drop()
+
+	select {
+	case gotPort := <-portCh:
+		if gotPort != "41560" {
+			t.Fatalf("tracker received port=%q, want %q", gotPort, "41560")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for tracker announce")
+	}
+
+	cl.SetMappedUDPPort(0)
+	if got := cl.MappedUDPPort(); got != 0 {
+		t.Fatalf("MappedUDPPort after reset = %d, want 0", got)
+	}
+}

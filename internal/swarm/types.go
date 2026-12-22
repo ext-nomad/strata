@@ -194,5 +194,6 @@ type EngineCounters struct {
 	HedgeTriggers      int64                   `json:"hedge_trigger_total"`
 	PieceDeadlines     int                     `json:"piece_deadline_count"`
 	HolepunchConnected int                     `json:"holepunch_connected_total"`
+	NATMappedPort      int                     `json:"nat_mapped_port,omitempty"`
 	Torrents           []TorrentEngineCounters `json:"torrents"`
 }

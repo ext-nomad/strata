@@ -528,7 +528,8 @@ func (e *Engine) ShortReadRepairCounts() (repaired, unfilled int64) {
 func (e *Engine) EngineCounters() EngineCounters {
 	var snap EngineCounters
 	if e.client != nil {
-		snap.HolepunchConnected = e.client.Stats().NumPeersDialableOnlyAfterHolepunch
+		snap.HolepunchConnected = e.client.HolepunchConnectedCount()
+		snap.NATMappedPort = e.client.MappedUDPPort()
 	}
 	for _, t := range e.ListActiveTorrents() {
 		tor := t.Underlying()

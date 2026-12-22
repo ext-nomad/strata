@@ -185,8 +185,13 @@ type Engine struct {
 
 	closeOnce sync.Once
 	closeCh   chan struct{}
+	natCancel context.CancelFunc
 	wg        sync.WaitGroup
 	logger    *logging.Logger
+
+	stunConnMu sync.Mutex
+	stunConn   *stunPacketConn
+	natMapper  *natMapper
 }
 
 func (e *Engine) log() *logging.Logger {
@@ -384,10 +389,58 @@ func (e *Engine) Start() error {
 		e.log().Println("PublicIp6:", e.clientConfig.PublicIp6)
 	}
 
+	useSTUN := !cfg.DisableUTP && !e.transport.DisableTrackers && len(e.transport.Dialers) == 0 && len(e.transport.Listeners) == 0
+	if useSTUN {
+		e.clientConfig.ListenPacket = func(network, addr string) (net.PacketConn, error) {
+			pc, listenErr := net.ListenPacket(network, addr)
+			if listenErr != nil {
+				return nil, listenErr
+			}
+			isIPv4 := network == "udp4"
+			if !isIPv4 && network == "udp" {
+				if ua, ok := pc.LocalAddr().(*net.UDPAddr); ok && ua != nil && ua.IP.To4() != nil {
+					isIPv4 = true
+				}
+			}
+			if !isIPv4 {
+				return pc, nil
+			}
+			sc := newSTUNPacketConn(pc)
+			e.stunConnMu.Lock()
+			e.stunConn = sc
+			e.stunConnMu.Unlock()
+			return sc, nil
+		}
+	}
+
 	var err error
 	e.client, err = torrent.NewClient(e.clientConfig)
 	if err != nil {
 		return err
+	}
+
+	if useSTUN {
+		e.stunConnMu.Lock()
+		sc := e.stunConn
+		e.stunConnMu.Unlock()
+		if sc != nil {
+			mapper := newNATMapper(sc, defaultSTUNServers, e.log(), func(port int) {
+				e.client.SetMappedUDPPort(port)
+			})
+			e.natMapper = mapper
+
+			initCtx, initCancel := context.WithTimeout(context.Background(), stunInitialProbeTimeout)
+			mapper.probeEIM(initCtx)
+			initCancel()
+
+			natCtx, natCancel := context.WithCancel(context.Background())
+			e.natCancel = natCancel
+			e.wg.Add(1)
+			go func() {
+				defer e.wg.Done()
+				mapper.run(natCtx)
+			}()
+		}
 	}
 
 	for _, d := range e.transport.Dialers {
@@ -444,6 +497,9 @@ func (e *Engine) Start() error {
 func (e *Engine) Close() error {
 	e.closeOnce.Do(func() {
 		close(e.closeCh)
+		if e.natCancel != nil {
+			e.natCancel()
+		}
 	})
 
 	if e.banStore != nil && e.client != nil {

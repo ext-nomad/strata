@@ -56,3 +56,22 @@ func (cl *Client) statsLocked() (stats ClientStats) {
 
 	return
 }
+
+// HolepunchConnectedCount returns the deduplicated number of peers connected via ut_holepunch.
+func (cl *Client) HolepunchConnectedCount() int {
+	if cl == nil {
+		return 0
+	}
+	cl.rLock()
+	defer cl.rUnlock()
+	if len(cl.dialableOnlyAfterHolepunch) == 0 && len(cl.probablyOnlyConnectedDueToHolepunch) == 0 {
+		return 0
+	}
+	count := len(cl.dialableOnlyAfterHolepunch)
+	for addr := range cl.probablyOnlyConnectedDueToHolepunch {
+		if _, dup := cl.dialableOnlyAfterHolepunch[addr]; !dup {
+			count++
+		}
+	}
+	return count
+}

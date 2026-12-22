@@ -106,6 +106,31 @@
 +	}
 +	return m, ok
 +}
+--- a/vendor/anacrolix-torrent/client-stats.go
++++ b/vendor/anacrolix-torrent/client-stats.go
+@@ -56,3 +56,22 @@ func (cl *Client) statsLocked() (stats ClientStats) {
+ 
+ 	return
+ }
++
++// HolepunchConnectedCount returns the deduplicated number of peers connected via ut_holepunch.
++func (cl *Client) HolepunchConnectedCount() int {
++	if cl == nil {
++		return 0
++	}
++	cl.rLock()
++	defer cl.rUnlock()
++	if len(cl.dialableOnlyAfterHolepunch) == 0 && len(cl.probablyOnlyConnectedDueToHolepunch) == 0 {
++		return 0
++	}
++	count := len(cl.dialableOnlyAfterHolepunch)
++	for addr := range cl.probablyOnlyConnectedDueToHolepunch {
++		if _, dup := cl.dialableOnlyAfterHolepunch[addr]; !dup {
++			count++
++		}
++	}
++	return count
++}
 --- a/vendor/anacrolix-torrent/client-tracker-announcer.go
 +++ b/vendor/anacrolix-torrent/client-tracker-announcer.go
 @@ -126,7 +126,7 @@ func (me *regularTrackerAnnounceDispatcher) initTables
@@ -311,7 +336,7 @@
  
  	// Set of addresses that have our client ID. This intentionally will
  	// include ourselves if we end up trying to connect to our own address
-@@ -116,13 +120,18 @@ type Client struct {
+@@ -116,15 +120,42 @@ type Client struct {
  
  	defaultLocalLtepProtocolMap LocalLtepProtocolMap
  
@@ -329,10 +354,34 @@
 +
 +	clientPeerBans
 +	clientBlocklistStats
++
++	mappedUDPPort atomic.Int32
++}
++
++// SetMappedUDPPort sets the STUN-discovered external UDP port advertised to trackers and peers.
++// A value of 0 falls back to the local listen port.
++func (cl *Client) SetMappedUDPPort(port int) {
++	if cl == nil {
++		return
++	}
++	if port < 0 || port > 65535 {
++		port = 0
++	}
++	cl.mappedUDPPort.Store(int32(port))
  }
  
++// MappedUDPPort returns the currently advertised external UDP port, or 0 if unset.
++func (cl *Client) MappedUDPPort() int {
++	if cl == nil {
++		return 0
++	}
++	return int(cl.mappedUDPPort.Load())
++}
++
  type clientWebseedState struct {
-@@ -325,6 +334,7 @@ func (cl *Client) init(cfg *ClientConfig) {
+ 	webseedRequestTimer   *time.Timer
+ 	webseedUpdateReason   updateRequestReason
+@@ -325,6 +356,7 @@ func (cl *Client) init(cfg *ClientConfig) {
  func (cl *Client) init(cfg *ClientConfig) {
  	cl.unlockHandlers.init()
  	cl.config = cfg
@@ -340,7 +389,7 @@
  	cl._mu.client = cl
  	cl.initLogger()
  	cl.regularTrackerAnnounceDispatcher.init(cl)
-@@ -333,7 +343,6 @@ func (cl *Client) init(cfg *ClientConfig) {
+@@ -333,7 +365,6 @@ func (cl *Client) init(cfg *ClientConfig) {
  		cfg.HTTPUserAgent = version.AnonymousHttpUserAgent
  		cfg.ExtendedHandshakeClientVersion = version.AnonymousExtendedHandshakeClientVersion
  		cfg.Bep20 = version.AnonymousBep20Prefix
@@ -348,7 +397,7 @@
  	}
  	g.MakeMap(&cl.dopplegangerAddrs)
  	g.MakeMap(&cl.torrentsByShortHash)
-@@ -384,7 +393,7 @@ func (cl *Client) init(cfg *ClientConfig) {
+@@ -384,7 +415,7 @@ func (cl *Client) init(cfg *ClientConfig) {
  	}
  
  	cl.websocketTrackers = websocketTrackers{
@@ -357,7 +406,7 @@
  		Slogger: cl.slogger.With("name", "websocketTrackers"),
  		GetAnnounceRequest: func(
  			event tracker.AnnounceEvent, infoHash [20]byte,
-@@ -481,9 +490,6 @@ func NewClient(cfg *ClientConfig) (cl *Client, err err
+@@ -481,9 +512,6 @@ func NewClient(cfg *ClientConfig) (cl *Client, err err
  		}
  	}
  
@@ -367,7 +416,7 @@
  	if !cfg.NoDHT {
  		for _, s := range sockets {
  			if pc, ok := s.(net.PacketConn); ok {
-@@ -576,7 +582,7 @@ func (cl *Client) NewAnacrolixDhtServer(conn net.Packe
+@@ -576,7 +604,7 @@ func (cl *Client) NewAnacrolixDhtServer(conn net.Packe
  func (cl *Client) NewAnacrolixDhtServer(conn net.PacketConn) (s *dht.Server, err error) {
  	logger := cl.logger.WithNames("dht", conn.LocalAddr().String())
  	cfg := dht.ServerConfig{
@@ -376,7 +425,7 @@
  		Conn:           conn,
  		OnAnnouncePeer: cl.onDHTAnnouncePeer,
  		PublicIP: func() net.IP {
-@@ -614,6 +620,7 @@ func (cl *Client) Close() (errs []error) {
+@@ -614,6 +642,7 @@ func (cl *Client) Close() (errs []error) {
  	// Close atomically, allow systems to break early if we're contended on the Client lock.
  	cl.closed.Set()
  	cl.webseedRequestTimer.Stop()
@@ -384,7 +433,7 @@
  	var closeGroup sync.WaitGroup // For concurrent cleanup to complete before returning
  	cl.lock()
  	for t := range cl.torrents {
-@@ -622,7 +629,6 @@ func (cl *Client) Close() (errs []error) {
+@@ -622,7 +651,6 @@ func (cl *Client) Close() (errs []error) {
  	// Can we not modify cl.torrents as we delete from it?
  	panicif.NotZero(len(cl.torrents))
  	panicif.NotZero(len(cl.torrentsByShortHash))
@@ -392,12 +441,10 @@
  	for i := range cl.onClose {
  		cl.onClose[len(cl.onClose)-1-i]()
  	}
-@@ -630,13 +636,107 @@ func (cl *Client) Close() (errs []error) {
- 	cl.event.Broadcast()
- 	closeGroup.Wait() // defer is LIFO. We want to Wait() after cl.unlock()
+@@ -632,11 +660,105 @@ func (cl *Client) Close() (errs []error) {
  	return
-+}
-+
+ }
+ 
 +// SetIPBlocklist replaces the IP filter at runtime.
 +func (cl *Client) SetIPBlocklist(list iplist.Ranger) {
 +	cl.lock()
@@ -441,8 +488,8 @@
 +		return 0
 +	}
 +	return inner.NumRanges()
- }
- 
++}
++
 +const maxTrackedBlockedIPs = 65536
 +
 +type BlockedRange struct {
@@ -501,7 +548,7 @@
  }
  
  func (cl *Client) wantConns() bool {
-@@ -873,7 +973,7 @@ func (cl *Client) initiateProtocolHandshakes(
+@@ -873,7 +995,7 @@ func (cl *Client) initiateProtocolHandshakes(
  	}
  	err = nc.SetDeadline(dl)
  	if err != nil {
@@ -510,7 +557,43 @@
  	}
  	err = cl.initiateHandshakes(ctx, c, t)
  	return
-@@ -1256,7 +1356,7 @@ func (cl *Client) runReceivedConn(c *PeerConn, release
+@@ -930,12 +1052,25 @@ func (cl *Client) dialAndCompleteHandshake(opts outgoi
+ 	}
+ 	defer dialPool.startDrainer()
+ 	dialTimeout := opts.t.getDialTimeoutUnlocked()
++	if opts.receivedHolepunchConnect && cl.config.NominalDialTimeout > dialTimeout {
++		dialTimeout = cl.config.NominalDialTimeout
++	}
+ 	{
+ 		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+ 		defer cancel()
++		dialedAny := false
+ 		for _, d := range cl.dialers {
++			if opts.receivedHolepunchConnect && !parseNetworkString(d.DialerNetwork()).Udp {
++				continue
++			}
+ 			dialPool.add(ctx, d)
++			dialedAny = true
+ 		}
++		if !dialedAny {
++			for _, d := range cl.dialers {
++				dialPool.add(ctx, d)
++			}
++		}
+ 	}
+ 	holepunchAddr, holepunchAddrErr := addrPortFromPeerRemoteAddr(addr)
+ 	headerObfuscationPolicy := opts.HeaderObfuscationPolicy
+@@ -1061,6 +1196,9 @@ func (cl *Client) incomingPeerPort() int {
+ 
+ // The port number for incoming peer connections. 0 if the client isn't listening.
+ func (cl *Client) incomingPeerPort() int {
++	if p := int(cl.mappedUDPPort.Load()); p > 0 {
++		return p
++	}
+ 	return cl.LocalPort()
+ }
+ 
+@@ -1256,7 +1394,7 @@ func (cl *Client) runReceivedConn(c *PeerConn, release
  func (cl *Client) runReceivedConn(c *PeerConn, releaseHandshake func()) {
  	err := c.conn.SetDeadline(time.Now().Add(cl.config.HandshakesTimeout))
  	if err != nil {
@@ -519,7 +602,7 @@
  	}
  	t, err := cl.receiveHandshakes(c)
  	releaseHandshake()
-@@ -1315,6 +1415,7 @@ func (t *Torrent) runHandshookConn(pc *PeerConn) error
+@@ -1315,6 +1453,7 @@ func (t *Torrent) runHandshookConn(pc *PeerConn) error
  		t.logger.Levelf(log.Debug, "local and remote peer ids are the same")
  		return nil
  	}
@@ -527,7 +610,7 @@
  	pc.r = deadlineReader{pc.conn, pc.r}
  	completedHandshakeConnectionFlags.Add(pc.connectionFlags(), 1)
  	if connIsIpv6(pc.conn) {
-@@ -1331,6 +1432,9 @@ func (t *Torrent) runHandshookConn(pc *PeerConn) error
+@@ -1331,6 +1470,9 @@ func (t *Torrent) runHandshookConn(pc *PeerConn) error
  	pc.startMessageWriter()
  	pc.sendInitialMessages()
  	pc.initUpdateRequestsTimer()
@@ -537,7 +620,17 @@
  
  	for _, cb := range pc.callbacks.StatusUpdated {
  		cb(StatusUpdatedEvent{
-@@ -1533,6 +1637,10 @@ func (cl *Client) badPeerIPPort(ip net.IP, port int) b
+@@ -1447,6 +1589,9 @@ func (cl *Client) dhtPort() (ret uint16) {
+ 	if len(cl.dhtServers) == 0 {
+ 		return
+ 	}
++	if p := cl.mappedUDPPort.Load(); p > 0 && p <= 65535 {
++		return uint16(p)
++	}
+ 	return uint16(missinggo.AddrPort(cl.dhtServers[len(cl.dhtServers)-1].Addr()))
+ }
+ 
+@@ -1533,6 +1678,10 @@ func (cl *Client) badPeerIPPort(ip net.IP, port int) b
  		panic(ip)
  	}
  	if _, ok := cl.badPeerIPs[ipAddr]; ok {
@@ -548,7 +641,7 @@
  		return true
  	}
  	return false
-@@ -1574,6 +1682,8 @@ func (cl *Client) newTorrentOpt(opts AddTorrentOpts) (
+@@ -1574,6 +1723,8 @@ func (cl *Client) newTorrentOpt(opts AddTorrentOpts) (
  			},
  		},
  		conns: make(map[*PeerConn]struct{}, 2*cl.config.EstablishedConnsPerTorrent),
@@ -557,7 +650,7 @@
  
  		storageOpener:       storageClient,
  		maxEstablishedConns: cl.config.EstablishedConnsPerTorrent,
-@@ -1960,7 +2070,7 @@ func (cl *Client) newDownloadRateLimitedReader(r io.Re
+@@ -1960,7 +2111,7 @@ func (cl *Client) newDownloadRateLimitedReader(r io.Re
  }
  
  func (cl *Client) newDownloadRateLimitedReader(r io.Reader) io.Reader {
@@ -2128,7 +2221,17 @@
  }
  
  // Also handles choking and unchoking of the remote peer.
-@@ -1806,7 +1850,31 @@ func (cn *PeerConn) nominalMaxRequests() maxRequests {
+@@ -1448,6 +1492,9 @@ func (c *PeerConn) pexPeerFlags() pp.PexPeerFlags {
+ 	if c.utp() {
+ 		f |= pp.PexSupportsUtp
+ 	}
++	if c.supportsExtension(utHolepunch.ExtensionName) {
++		f |= pp.PexHolepunchSupport
++	}
+ 	return f
+ }
+ 
+@@ -1806,7 +1853,31 @@ func (cn *PeerConn) nominalMaxRequests() maxRequests {
  
  // The actual value to use as the maximum outbound requests.
  func (cn *PeerConn) nominalMaxRequests() maxRequests {
@@ -2161,7 +2264,7 @@
  }
  
  // Set the Peer loggers. This is given Client loggers, and later Torrent loggers when the Torrent is
-@@ -1995,7 +2063,8 @@ func (cn *PeerConn) request(r RequestIndex) (more bool
+@@ -1995,7 +2066,8 @@ func (cn *PeerConn) request(r RequestIndex) (more bool
  	if cn.requestState.Requests.Contains(r) {
  		return true, nil
  	}
@@ -2171,7 +2274,7 @@
  		return true, errors.New("too many outstanding requests")
  	}
  	cn.requestState.Requests.Add(r)
-@@ -2029,6 +2098,12 @@ func (cn *PeerConn) onNeedUpdateRequests(reason update
+@@ -2029,6 +2101,12 @@ func (cn *PeerConn) onNeedUpdateRequests(reason update
  // Sets a reason to update requests, and if there wasn't already one, handle it.
  func (cn *PeerConn) onNeedUpdateRequests(reason updateRequestReason) {
  	if cn.needRequestUpdate != "" {
@@ -2184,7 +2287,7 @@
  		return
  	}
  	cn.needRequestUpdate = reason
-@@ -2036,16 +2111,59 @@ func (cn *PeerConn) onNeedUpdateRequests(reason update
+@@ -2036,16 +2114,59 @@ func (cn *PeerConn) onNeedUpdateRequests(reason update
  	cn.locker().DeferUniqueUnaryFunc(cn, cn.handleOnNeedUpdateRequests)
  }
  
@@ -2248,7 +2351,7 @@
  	}
  	c.decExpectedChunkReceive(r)
  	return true
-@@ -2068,6 +2186,13 @@ func (c *PeerConn) deleteRequest(r RequestIndex) bool 
+@@ -2068,6 +2189,13 @@ func (c *PeerConn) deleteRequest(r RequestIndex) bool 
  	if !c.requestState.Requests.CheckedRemove(r) {
  		return false
  	}
@@ -2262,7 +2365,7 @@
  	for _, f := range c.callbacks.DeletedRequest {
  		f(PeerRequestEvent{c.peerPtr(), c.t.requestIndexToRequest(r)})
  	}
-@@ -2148,11 +2273,23 @@ func (c *PeerConn) checkReceivedChunk(req RequestIndex
+@@ -2148,11 +2276,23 @@ func (c *PeerConn) checkReceivedChunk(req RequestIndex
  		// Request has been satisfied.
  		if c.deleteRequest(req) || c.requestState.Cancelled.CheckedRemove(req) {
  			intended = true
@@ -4876,11 +4979,10 @@
  	"text/tabwriter"
  	"time"
  	"unique"
-@@ -96,7 +97,59 @@ type Torrent struct {
- 	infoHashV2 g.Option[infohash_v2.T]
+@@ -97,6 +98,58 @@ type Torrent struct {
  
  	pieces []pieceState
-+
+ 
 +	// swarmStartedAt records when streaming deadlines or elevated piece priorities were first set,
 +	// used to calculate the swarm cold-start grace period.
 +	swarmStartedAt time.Time
@@ -4910,7 +5012,7 @@
 +	hedgeWindowCount       atomic.Int64
 +	hedgeTriggerCount      atomic.Int64
 +	requestsStolenCount    atomic.Int64
- 
++
 +	// Per-torrent download rate limiter, always non-nil (rate.Inf = unlimited).
 +	// Layered independently on top of ClientConfig.DownloadRateLimiter.
 +	downloadRateLimiter *rate.Limiter
@@ -5014,16 +5116,16 @@
  	if len(t.conns) == 0 {
  		panicif.NotZero(len(t.requestState))
  	}
-@@ -2704,9 +2787,6 @@ func (t *Torrent) newConnsAllowed() bool {
+@@ -2706,9 +2789,6 @@ func (t *Torrent) newConnsAllowed() bool {
+ 	if t.closed.IsSet() {
  		return false
  	}
- 	if t.closed.IsSet() {
+-	if rl := t.cl.config.DownloadRateLimiter; rl != nil && rl.Tokens() <= 0 {
 -		return false
 -	}
--	if rl := t.cl.config.DownloadRateLimiter; rl != nil && rl.Tokens() <= 0 {
- 		return false
- 	}
  	if t.needData() {
+ 		return true
+ 	}
 @@ -2808,6 +2888,8 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
  	}()
  
@@ -5115,7 +5217,15 @@
  	}
  	g.MakeMapWithCap(&ws.activeRequests, ws.client.MaxRequests)
  	ws.locker = t.cl.locker()
-@@ -4068,3 +4176,4 @@ func (t *Torrent) progressUnitFloat() float64 {
+@@ -3740,6 +3848,7 @@ func (t *Torrent) handleReceivedUtHolepunchMsg(msg utH
+ 		return nil
+ 	case utHolepunch.Error:
+ 		torrent.Add("holepunch error messages received", 1)
++		torrent.Add(fmt.Sprintf("holepunch error code %d", msg.ErrCode), 1)
+ 		t.logger.Levelf(log.Debug, "received ut_holepunch error message from %v: %v", sender, msg.ErrCode)
+ 		return nil
+ 	default:
+@@ -4068,3 +4177,4 @@ func (t *Torrent) progressUnitFloat() float64 {
  	}
  	return 1 - float64(t.bytesMissingLocked())/float64(t.info.TotalLength())
  }

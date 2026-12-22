@@ -132,6 +132,28 @@ type Client struct {
 
 	clientPeerBans
 	clientBlocklistStats
+
+	mappedUDPPort atomic.Int32
+}
+
+// SetMappedUDPPort sets the STUN-discovered external UDP port advertised to trackers and peers.
+// A value of 0 falls back to the local listen port.
+func (cl *Client) SetMappedUDPPort(port int) {
+	if cl == nil {
+		return
+	}
+	if port < 0 || port > 65535 {
+		port = 0
+	}
+	cl.mappedUDPPort.Store(int32(port))
+}
+
+// MappedUDPPort returns the currently advertised external UDP port, or 0 if unset.
+func (cl *Client) MappedUDPPort() int {
+	if cl == nil {
+		return 0
+	}
+	return int(cl.mappedUDPPort.Load())
 }
 
 type clientWebseedState struct {
@@ -1030,11 +1052,24 @@ func (cl *Client) dialAndCompleteHandshake(opts outgoingConnOpts) (c *PeerConn, 
 	}
 	defer dialPool.startDrainer()
 	dialTimeout := opts.t.getDialTimeoutUnlocked()
+	if opts.receivedHolepunchConnect && cl.config.NominalDialTimeout > dialTimeout {
+		dialTimeout = cl.config.NominalDialTimeout
+	}
 	{
 		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
 		defer cancel()
+		dialedAny := false
 		for _, d := range cl.dialers {
+			if opts.receivedHolepunchConnect && !parseNetworkString(d.DialerNetwork()).Udp {
+				continue
+			}
 			dialPool.add(ctx, d)
+			dialedAny = true
+		}
+		if !dialedAny {
+			for _, d := range cl.dialers {
+				dialPool.add(ctx, d)
+			}
 		}
 	}
 	holepunchAddr, holepunchAddrErr := addrPortFromPeerRemoteAddr(addr)
@@ -1161,6 +1196,9 @@ func (cl *Client) outgoingConnection(
 
 // The port number for incoming peer connections. 0 if the client isn't listening.
 func (cl *Client) incomingPeerPort() int {
+	if p := int(cl.mappedUDPPort.Load()); p > 0 {
+		return p
+	}
 	return cl.LocalPort()
 }
 
@@ -1550,6 +1588,9 @@ func (pc *PeerConn) sendInitialMessages() {
 func (cl *Client) dhtPort() (ret uint16) {
 	if len(cl.dhtServers) == 0 {
 		return
+	}
+	if p := cl.mappedUDPPort.Load(); p > 0 && p <= 65535 {
+		return uint16(p)
 	}
 	return uint16(missinggo.AddrPort(cl.dhtServers[len(cl.dhtServers)-1].Addr()))
 }

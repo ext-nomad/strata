@@ -1492,6 +1492,9 @@ func (c *PeerConn) pexPeerFlags() pp.PexPeerFlags {
 	if c.utp() {
 		f |= pp.PexSupportsUtp
 	}
+	if c.supportsExtension(utHolepunch.ExtensionName) {
+		f |= pp.PexHolepunchSupport
+	}
 	return f
 }
 
