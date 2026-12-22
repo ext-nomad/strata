@@ -1,10 +1,26 @@
 # Strata
 
-Strata is a single-process FUSE3 virtual filesystem and embedded BitTorrent streaming engine written in Go for Jellyfin, Plex, and Emby. It exposes media libraries as ordinary video files over Direct I/O and pulls bytes on demand from an in-process BitTorrent engine (`anacrolix/torrent v1.63.0` with patches in `patches/anacrolix-torrent.patch`).
-
-Development and the full test suite also run on macOS without root privileges or FUSE.
+Single-process FUSE3 virtual filesystem and embedded BitTorrent streaming engine written in Go for Jellyfin, Plex, Emby, and local players.
 
 ![Strata dashboard](docs/screenshots/dashboard.png)
+
+## Overview
+
+Maintaining a large movie and TV library on a home server normally requires terabytes of local storage because every video has to be downloaded in full before a media server can index or play it. On a small server or NAS with limited disk space, capacity runs out long before network bandwidth does.
+
+Strata keeps the library catalog local while leaving video data on BitTorrent. Each movie or episode on disk is a small `.mkv` stub file that stores a torrent reference, file index, and byte size. Strata mounts a FUSE3 virtual filesystem over the stub directory and exposes every entry as a full-sized, seekable video file.
+
+Jellyfin, Plex, Emby, or any local player reads the mounted directory like a normal drive, with no media-server plugins or external debrid services. When playback starts or the viewer seeks, the embedded BitTorrent engine wakes the torrent and reads the requested byte ranges into a bounded RAM cache. Full video files are not written to disk; local storage holds only the stub files, SQLite state, and an optional size-capped warmup cache for file headers and footers.
+
+## Features
+
+- Movies and TV episodes appear as ordinary seekable `.mkv` files with their real sizes on a FUSE3 mount, while only small stub files live on disk.
+- A single RAM budget bounds streaming memory and keeps a rewind window for short backward seeks; an optional quota-limited SSD warmup cache stores file heads and tails locally to speed up playback starts and library scans.
+- The in-process BitTorrent engine (`anacrolix/torrent` with local patches) schedules pieces by playout deadline, hedges stalled requests, drops slow peers, and isolates and bans peers sending corrupt data. Multi-file season packs share one torrent instance so active playback takes priority over paused episodes.
+- Live playback, pauses, and background `ffmpeg` scans are inferred from POSIX read patterns without extra media-server setup. Optional Plex and Jellyfin webhooks confirm playback earlier and match localized titles by IMDb ID, and the syncer can trigger library refreshes directly.
+- An optional scheduled syncer discovers movies and TV series via TMDB, scores releases from Torrentio and Prowlarr against configurable quality and language rules, upgrades existing entries when higher-scored releases appear, tracks TV series by season, and pulls requests from Plex Watchlist or Overseerr/Jellyseerr. Titles can also be added, listed, or removed over HTTP via `/api/library/*`.
+- Tracker and metadata traffic can be routed through HTTP, HTTPS, or SOCKS proxies with `NO_PROXY` and LAN/CIDR bypasses. Strata also supports hot-swappable IP blocklists and automatic STUN external UDP port discovery with keepalive on Endpoint-Independent NAT.
+- Everything runs in one static Go binary backed by SQLite, with no external database or separate torrent daemon. Port `9080` serves the dashboard, runtime settings editor, live log stream, JSON metrics, and `pprof`.
 
 ## How it works
 
@@ -30,7 +46,6 @@ internal/stream  Manager (pathState), FileSession, Pump, flightTable, webhooks
 - Handle promotion (`TierProbe -> TierInferredWarm -> TierInferredSteady`), scanner guards against `ffmpeg`, and pause/backpressure inference work from POSIX read patterns without webhooks. Playback webhooks (`/playback/webhook`, `/plex/webhook`, `/jellyfin/webhook`) speed up confirmation and grace handling.
 - Vendored `anacrolix/torrent` patches add playout-deadline scheduling (preempting paused torrents on shared hashes), adaptive pipelining, request stealing, p95 tail-hedging with a circuit breaker, PEX churn, slow-outlier ejection with sole-source protection, poisoner parole (`PieceParole`) and peer bans (`PeerBan`), interruptible per-torrent rate limiting, and hot-swappable IP blocklists.
 - State lives in SQLite via pure-Go `modernc.org/sqlite` (WAL mode) with zero CGO required for static Linux builds. Explicit HTTP/HTTPS/SOCKS proxy routing runs through `pkg/network.ProxyManager` with LAN/CIDR and `NO_PROXY` bypass. UPnP and BoltDB backends are removed from the vendored BitTorrent tree.
-- A built-in scheduler and syncer can populate libraries from TMDB, Prowlarr, Torrentio, Seerr, and watchlists, and a live Web UI runs on port `9080`.
 
 See [docs/architecture.md](docs/architecture.md) for package layering, lock ordering, USMA budget math, patch details, and shutdown order.
 
