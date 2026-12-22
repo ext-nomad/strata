@@ -459,6 +459,9 @@ func (c *l2Cache) Init(info *metainfo.Info, hash metainfo.Hash) {
 		responsive, adaptive = c.engine.shieldConfig()
 	}
 	c.shield = newAdaptiveShield(c.cleanStop, &c.wg, responsive, adaptive)
+	if c.engine != nil {
+		c.shield.logger = c.engine.log()
+	}
 	hHex := hash.HexString()
 	if len(hHex) > 8 {
 		hHex = hHex[:8]
@@ -1001,7 +1004,7 @@ func (c *l2Cache) getRemPieces() []*l2Piece {
 		now := time.Now()
 		if now.Sub(c.lastEvictLog) > 5*time.Second {
 			c.lastEvictLog = now
-			logger.Printf("[WARN] Cache over capacity but all pieces protected: %dMB/%dMB; active readers: %v", fill>>20, capVal>>20, c.activeReaders.Load())
+			c.engine.log().Printf("[WARN] Cache over capacity but all pieces protected: %dMB/%dMB; active readers: %v", fill>>20, capVal>>20, c.activeReaders.Load())
 		}
 	}
 

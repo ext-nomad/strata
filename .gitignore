@@ -5,6 +5,7 @@ config.json
 # Build artifacts and profiles
 /strata
 default.pgo
+*.test
 
 # Runtime state and logs
 logs/

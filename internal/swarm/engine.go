@@ -44,8 +44,16 @@ var dhtBootstrapHosts = []string{
 }
 
 type torrentSlogHandler struct {
-	attrs []slog.Attr
-	group string
+	attrs  []slog.Attr
+	group  string
+	logger *logging.Logger
+}
+
+func (h torrentSlogHandler) log() *logging.Logger {
+	if h.logger != nil {
+		return h.logger
+	}
+	return logger
 }
 
 func (h torrentSlogHandler) Enabled(_ context.Context, level slog.Level) bool {
@@ -81,13 +89,14 @@ func (h torrentSlogHandler) Handle(_ context.Context, r slog.Record) error {
 	if msg == "" {
 		return nil
 	}
+	lg := h.log()
 	if r.Level < slog.LevelWarn || strings.Contains(msg, "announce dispatcher torrent input is not synced") {
 		if logging.IsDebug() {
-			logger.Debugln(msg)
+			lg.Debugln(msg)
 		}
 		return nil
 	}
-	logger.Println(msg)
+	lg.Println(msg)
 	return nil
 }
 
@@ -95,7 +104,7 @@ func (h torrentSlogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	next := make([]slog.Attr, len(h.attrs)+len(attrs))
 	copy(next, h.attrs)
 	copy(next[len(h.attrs):], attrs)
-	return torrentSlogHandler{attrs: next, group: h.group}
+	return torrentSlogHandler{attrs: next, group: h.group, logger: h.logger}
 }
 
 func (h torrentSlogHandler) WithGroup(name string) slog.Handler {
@@ -106,7 +115,7 @@ func (h torrentSlogHandler) WithGroup(name string) slog.Handler {
 	if h.group != "" {
 		group = h.group + "." + name
 	}
-	return torrentSlogHandler{attrs: h.attrs, group: group}
+	return torrentSlogHandler{attrs: h.attrs, group: group, logger: h.logger}
 }
 
 // Engine owns the torrent.Client, L2 cache, lifecycle management, and network policies.
@@ -177,6 +186,14 @@ type Engine struct {
 	closeOnce sync.Once
 	closeCh   chan struct{}
 	wg        sync.WaitGroup
+	logger    *logging.Logger
+}
+
+func (e *Engine) log() *logging.Logger {
+	if e != nil && e.logger != nil {
+		return e.logger
+	}
+	return logger
 }
 
 // NewEngine constructs a new Engine instance.
@@ -195,6 +212,7 @@ func NewEngine(opts EngineOptions) *Engine {
 		onPieceCorruption: opts.OnPieceCorruption,
 		onReachability:    opts.OnReachability,
 		onRemoveTorrent:   opts.OnRemoveTorrent,
+		logger:            opts.Logger,
 		closeCh:           make(chan struct{}),
 		inFlightWakes:     make(map[string]*asyncWakeEntry),
 		trackers:          newTrackerLoader(),
@@ -229,7 +247,7 @@ func (e *Engine) Start() error {
 		blocklist, _ = e.readBlockedIP()
 	}
 
-	e.clientConfig.Slogger = slog.New(torrentSlogHandler{})
+	e.clientConfig.Slogger = slog.New(torrentSlogHandler{logger: e.log()})
 
 	e.clientConfig.DefaultStorage = e.storage
 
@@ -262,7 +280,7 @@ func (e *Engine) Start() error {
 			return func() ([]dht.Addr, error) {
 				addrs := e.resolveDHTBootstrapNodes()
 				if len(addrs) == 0 {
-					logger.Println("DHT Bootstrap: using library defaults (resolution failed)")
+					e.log().Println("DHT Bootstrap: using library defaults (resolution failed)")
 					return dht.GlobalBootstrapAddrs(network)
 				}
 				return addrs, nil
@@ -313,10 +331,10 @@ func (e *Engine) Start() error {
 	e.clientConfig.UploadRateLimiter = rateLimiter(cfg.UploadRateLimit * 1024)
 
 	if cfg.PeersListenPort > 0 {
-		logger.Println("Set listen port", cfg.PeersListenPort)
+		e.log().Println("Set listen port", cfg.PeersListenPort)
 		e.clientConfig.ListenPort = cfg.PeersListenPort
 	} else {
-		logger.Println("Set listen port to random autoselect (0)")
+		e.log().Println("Set listen port to random autoselect (0)")
 		e.clientConfig.ListenPort = 0
 		if cfg.DisableDHT && cfg.DisableUTP && cfg.DisablePEX {
 			if !(e.clientConfig.DisableTCP && e.clientConfig.DisableUTP && e.clientConfig.NoDHT) {
@@ -331,7 +349,7 @@ func (e *Engine) Start() error {
 	}
 
 	if err := e.configureProxy(); err != nil {
-		logger.Println("Proxy configuration error:", err)
+		e.log().Println("Proxy configuration error:", err)
 	}
 
 	if !cfg.DisableDHT && e.clientConfig.PublicIp4 == nil {
@@ -340,14 +358,14 @@ func (e *Engine) Start() error {
 		e.clientConfig.PublicIp4, err = publicip.Get4(ipCtx)
 		cancel()
 		if err != nil {
-			logger.Printf("error getting public ipv4 address: %v", err)
+			e.log().Printf("error getting public ipv4 address: %v", err)
 		}
 	}
 	if e.clientConfig.PublicIp4 != nil && e.clientConfig.PublicIp4.To4() == nil {
 		e.clientConfig.PublicIp4 = nil
 	}
 	if e.clientConfig.PublicIp4 != nil {
-		logger.Println("PublicIp4:", e.clientConfig.PublicIp4)
+		e.log().Println("PublicIp4:", e.clientConfig.PublicIp4)
 	}
 
 	if !cfg.DisableDHT && e.clientConfig.PublicIp6 == nil && cfg.EnableIPv6 {
@@ -356,14 +374,14 @@ func (e *Engine) Start() error {
 		e.clientConfig.PublicIp6, err = publicip.Get6(ipCtx)
 		cancel()
 		if err != nil {
-			logger.Printf("error getting public ipv6 address: %v", err)
+			e.log().Printf("error getting public ipv6 address: %v", err)
 		}
 	}
 	if e.clientConfig.PublicIp6 != nil && e.clientConfig.PublicIp6.To16() == nil {
 		e.clientConfig.PublicIp6 = nil
 	}
 	if e.clientConfig.PublicIp6 != nil {
-		logger.Println("PublicIp6:", e.clientConfig.PublicIp6)
+		e.log().Println("PublicIp6:", e.clientConfig.PublicIp6)
 	}
 
 	var err error
@@ -381,11 +399,11 @@ func (e *Engine) Start() error {
 
 	if e.banStore != nil {
 		if ips, err := e.banStore.LoadPeerBans(e.banMaxAge); err == nil {
-			torrent.LoadBans(ips)
+			e.client.LoadBans(ips)
 		}
-		torrent.SetOnBan(func(ip string) {
+		e.client.SetOnBan(func(ip string) {
 			if err := e.banStore.SavePeerBan(ip); err != nil {
-				logger.Printf("[WARN] Failed to persist peer ban for %s: %v", ip, err)
+				e.log().Printf("[WARN] Failed to persist peer ban for %s: %v", ip, err)
 			}
 		})
 	}
@@ -428,8 +446,8 @@ func (e *Engine) Close() error {
 		close(e.closeCh)
 	})
 
-	if e.banStore != nil {
-		torrent.SetOnBan(nil)
+	if e.banStore != nil && e.client != nil {
+		e.client.SetOnBan(nil)
 	}
 
 	if e.trackers != nil {
@@ -672,7 +690,7 @@ func (e *Engine) ConfigureBlocklist(stateDir string, enabled bool, filter string
 	if !enabled {
 		e.SetIPBlocklist(nil)
 	} else if list, err := e.readBlockedIP(); err != nil {
-		logger.Printf("[BlockList] WARNING: failed to reload blocklist on config update: %v", err)
+		e.log().Printf("[BlockList] WARNING: failed to reload blocklist on config update: %v", err)
 	} else {
 		e.SetIPBlocklist(list)
 	}
@@ -709,7 +727,7 @@ func (e *Engine) readBlockedIP() (iplist.Ranger, error) {
 	if stateDir != "" {
 		path := filepath.Join(stateDir, "blocklist")
 		if _, err := os.Stat(path); err == nil {
-			logger.Printf("Reading blocklist from state dir: %s", path)
+			e.log().Printf("Reading blocklist from state dir: %s", path)
 			return parseBlocklistFile(path, filter)
 		}
 	}
@@ -718,16 +736,43 @@ func (e *Engine) readBlockedIP() (iplist.Ranger, error) {
 	if err == nil {
 		path := filepath.Join(filepath.Dir(exePath), "blocklist")
 		if _, err := os.Stat(path); err == nil {
-			logger.Printf("Reading blocklist from executable dir: %s", path)
+			e.log().Printf("Reading blocklist from executable dir: %s", path)
 			return parseBlocklistFile(path, filter)
 		}
 	}
 	return nil, nil
 }
 
-// BannedCount returns the number of IPs banned across the client.
+// BannedCount returns the number of IPs banned across this engine's client.
 func (e *Engine) BannedCount() int {
-	return torrent.BannedCount()
+	if e == nil || e.client == nil {
+		return 0
+	}
+	return e.client.BannedCount()
+}
+
+// IPBlocklistRejections returns the total IP blocklist rejections on this engine's client.
+func (e *Engine) IPBlocklistRejections() uint64 {
+	if e == nil || e.client == nil {
+		return 0
+	}
+	return e.client.IPBlocklistRejections()
+}
+
+// IPBlocklistDistinctIPs returns the number of distinct blocked IPs tracked on this engine's client.
+func (e *Engine) IPBlocklistDistinctIPs() uint64 {
+	if e == nil || e.client == nil {
+		return 0
+	}
+	return e.client.IPBlocklistDistinctIPs()
+}
+
+// IPBlocklistTopRanges returns the top n blocked IP ranges on this engine's client.
+func (e *Engine) IPBlocklistTopRanges(n int) []torrent.BlockedRange {
+	if e == nil || e.client == nil {
+		return nil
+	}
+	return e.client.IPBlocklistTopRanges(n)
 }
 
 // SetPieceCorruptionHandler sets the callback for piece corruption events.
@@ -915,14 +960,14 @@ func (e *Engine) configureProxy() error {
 		if err := validateProxyMode(pMode); err != nil {
 			return err
 		}
-		logger.Printf("Proxy configured: %s://%s (mode %s)", parsedURL.Scheme, parsedURL.Host, pMode)
+		e.log().Printf("Proxy configured: %s://%s (mode %s)", parsedURL.Scheme, parsedURL.Host, pMode)
 	}
 
 	var proxyFunc func(*http.Request) (*url.URL, error)
 	if pRouter != nil {
 		proxyFunc = pRouter
 		e.clientConfig.HTTPProxy = proxyFunc
-		logger.Println("Proxy routing is delegated to router")
+		e.log().Println("Proxy routing is delegated to router")
 	} else if parsedURL != nil {
 		proxyFunc = func(req *http.Request) (*url.URL, error) {
 			return parsedURL, nil

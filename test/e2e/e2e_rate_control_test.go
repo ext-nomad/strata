@@ -11,6 +11,7 @@ import (
 )
 
 func TestE2E_Rate_InferredPauseBackpressureAndResume(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		media := e2e.NewMedia("rate_inferred_pause", 256*1024*1024, 2*1024*1024)
 		env := e2e.NewEnv(t, e2e.Config{TotalMemoryMB: 256})
@@ -80,6 +81,7 @@ func TestE2E_Rate_InferredPauseBackpressureAndResume(t *testing.T) {
 }
 
 func TestE2E_Rate_StarvationRecovery(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		media := e2e.NewMedia("starvation_rec", 128*1024*1024, 2*1024*1024)
 		env := e2e.NewEnv(t, e2e.Config{TotalMemoryMB: 256})
@@ -146,6 +148,7 @@ func TestE2E_Rate_StarvationRecovery(t *testing.T) {
 }
 
 func TestE2E_Rate_PerTorrentIsolationAndGlobalCapPreserved(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		env := e2e.NewEnv(t, e2e.Config{
 			TotalMemoryMB:       256,
@@ -266,6 +269,7 @@ func TestE2E_Rate_PerTorrentIsolationAndGlobalCapPreserved(t *testing.T) {
 }
 
 func TestE2E_Rate_HighBitrateRemuxAdaptation(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		env := e2e.NewEnv(t, e2e.Config{
 			TotalMemoryMB: 512,

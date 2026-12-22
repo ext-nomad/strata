@@ -285,7 +285,7 @@
  
  	// Set of addresses that have our client ID. This intentionally will
  	// include ourselves if we end up trying to connect to our own address
-@@ -116,13 +120,15 @@ type Client struct {
+@@ -116,13 +120,18 @@ type Client struct {
  
  	defaultLocalLtepProtocolMap LocalLtepProtocolMap
  
@@ -300,10 +300,13 @@
 +	announceCooldownMu sync.Mutex
 +	announceFails      map[string]int
 +	announceCooldown   map[string]time.Time
++
++	clientPeerBans
++	clientBlocklistStats
  }
  
  type clientWebseedState struct {
-@@ -325,6 +331,7 @@ func (cl *Client) init(cfg *ClientConfig) {
+@@ -325,6 +334,7 @@ func (cl *Client) init(cfg *ClientConfig) {
  func (cl *Client) init(cfg *ClientConfig) {
  	cl.unlockHandlers.init()
  	cl.config = cfg
@@ -311,7 +314,7 @@
  	cl._mu.client = cl
  	cl.initLogger()
  	cl.regularTrackerAnnounceDispatcher.init(cl)
-@@ -333,7 +340,6 @@ func (cl *Client) init(cfg *ClientConfig) {
+@@ -333,7 +343,6 @@ func (cl *Client) init(cfg *ClientConfig) {
  		cfg.HTTPUserAgent = version.AnonymousHttpUserAgent
  		cfg.ExtendedHandshakeClientVersion = version.AnonymousExtendedHandshakeClientVersion
  		cfg.Bep20 = version.AnonymousBep20Prefix
@@ -319,7 +322,7 @@
  	}
  	g.MakeMap(&cl.dopplegangerAddrs)
  	g.MakeMap(&cl.torrentsByShortHash)
-@@ -384,7 +390,7 @@ func (cl *Client) init(cfg *ClientConfig) {
+@@ -384,7 +393,7 @@ func (cl *Client) init(cfg *ClientConfig) {
  	}
  
  	cl.websocketTrackers = websocketTrackers{
@@ -328,7 +331,7 @@
  		Slogger: cl.slogger.With("name", "websocketTrackers"),
  		GetAnnounceRequest: func(
  			event tracker.AnnounceEvent, infoHash [20]byte,
-@@ -481,9 +487,6 @@ func NewClient(cfg *ClientConfig) (cl *Client, err err
+@@ -481,9 +490,6 @@ func NewClient(cfg *ClientConfig) (cl *Client, err err
  		}
  	}
  
@@ -338,7 +341,7 @@
  	if !cfg.NoDHT {
  		for _, s := range sockets {
  			if pc, ok := s.(net.PacketConn); ok {
-@@ -576,7 +579,7 @@ func (cl *Client) NewAnacrolixDhtServer(conn net.Packe
+@@ -576,7 +582,7 @@ func (cl *Client) NewAnacrolixDhtServer(conn net.Packe
  func (cl *Client) NewAnacrolixDhtServer(conn net.PacketConn) (s *dht.Server, err error) {
  	logger := cl.logger.WithNames("dht", conn.LocalAddr().String())
  	cfg := dht.ServerConfig{
@@ -347,7 +350,7 @@
  		Conn:           conn,
  		OnAnnouncePeer: cl.onDHTAnnouncePeer,
  		PublicIP: func() net.IP {
-@@ -614,6 +617,7 @@ func (cl *Client) Close() (errs []error) {
+@@ -614,6 +620,7 @@ func (cl *Client) Close() (errs []error) {
  	// Close atomically, allow systems to break early if we're contended on the Client lock.
  	cl.closed.Set()
  	cl.webseedRequestTimer.Stop()
@@ -355,7 +358,7 @@
  	var closeGroup sync.WaitGroup // For concurrent cleanup to complete before returning
  	cl.lock()
  	for t := range cl.torrents {
-@@ -622,7 +626,6 @@ func (cl *Client) Close() (errs []error) {
+@@ -622,7 +629,6 @@ func (cl *Client) Close() (errs []error) {
  	// Can we not modify cl.torrents as we delete from it?
  	panicif.NotZero(len(cl.torrents))
  	panicif.NotZero(len(cl.torrentsByShortHash))
@@ -363,7 +366,7 @@
  	for i := range cl.onClose {
  		cl.onClose[len(cl.onClose)-1-i]()
  	}
-@@ -630,13 +633,100 @@ func (cl *Client) Close() (errs []error) {
+@@ -630,13 +636,107 @@ func (cl *Client) Close() (errs []error) {
  	cl.event.Broadcast()
  	closeGroup.Wait() // defer is LIFO. We want to Wait() after cl.unlock()
  	return
@@ -413,24 +416,20 @@
 +	}
 +	return inner.NumRanges()
  }
-+
+ 
 +const maxTrackedBlockedIPs = 65536
-+
-+var (
-+	ipBlocklistRejections atomic.Uint64
-+	ipBlocklistIPs        sync.Map
-+	ipBlocklistDistinct   atomic.Uint64
-+	ipBlocklistByRange    sync.Map
-+)
 +
 +type BlockedRange struct {
 +	Description string `json:"description"`
 +	IPs         uint64 `json:"ips"`
 +}
 +
-+func IPBlocklistTopRanges(n int) []BlockedRange {
++func (cl *Client) IPBlocklistTopRanges(n int) []BlockedRange {
++	if cl == nil {
++		return nil
++	}
 +	var out []BlockedRange
-+	ipBlocklistByRange.Range(func(k, v any) bool {
++	cl.ipBlocklistByRange.Range(func(k, v any) bool {
 +		out = append(out, BlockedRange{k.(string), v.(*atomic.Uint64).Load()})
 +		return true
 +	})
@@ -441,9 +440,20 @@
 +	return out
 +}
 +
-+func IPBlocklistRejections() uint64  { return ipBlocklistRejections.Load() }
-+func IPBlocklistDistinctIPs() uint64 { return ipBlocklistDistinct.Load() }
- 
++func (cl *Client) IPBlocklistRejections() uint64 {
++	if cl == nil {
++		return 0
++	}
++	return cl.ipBlocklistRejections.Load()
++}
++
++func (cl *Client) IPBlocklistDistinctIPs() uint64 {
++	if cl == nil {
++		return 0
++	}
++	return cl.ipBlocklistDistinct.Load()
++}
++
  func (cl *Client) ipBlockRange(ip net.IP) (r iplist.Range, blocked bool) {
  	if cl.ipBlockList == nil {
  		return
@@ -451,12 +461,12 @@
 -	return cl.ipBlockList.Lookup(ip)
 +	r, blocked = cl.ipBlockList.Lookup(ip)
 +	if blocked {
-+		ipBlocklistRejections.Add(1)
++		cl.ipBlocklistRejections.Add(1)
 +		ipKey := ip.String()
-+		if _, seen := ipBlocklistIPs.Load(ipKey); !seen && ipBlocklistDistinct.Load() < maxTrackedBlockedIPs {
-+			if _, loaded := ipBlocklistIPs.LoadOrStore(ipKey, struct{}{}); !loaded {
-+				ipBlocklistDistinct.Add(1)
-+				c, _ := ipBlocklistByRange.LoadOrStore(r.Description, new(atomic.Uint64))
++		if _, seen := cl.ipBlocklistIPs.Load(ipKey); !seen && cl.ipBlocklistDistinct.Load() < maxTrackedBlockedIPs {
++			if _, loaded := cl.ipBlocklistIPs.LoadOrStore(ipKey, struct{}{}); !loaded {
++				cl.ipBlocklistDistinct.Add(1)
++				c, _ := cl.ipBlocklistByRange.LoadOrStore(r.Description, new(atomic.Uint64))
 +				c.(*atomic.Uint64).Add(1)
 +			}
 +		}
@@ -465,7 +475,7 @@
  }
  
  func (cl *Client) wantConns() bool {
-@@ -873,7 +963,7 @@ func (cl *Client) initiateProtocolHandshakes(
+@@ -873,7 +973,7 @@ func (cl *Client) initiateProtocolHandshakes(
  	}
  	err = nc.SetDeadline(dl)
  	if err != nil {
@@ -474,7 +484,7 @@
  	}
  	err = cl.initiateHandshakes(ctx, c, t)
  	return
-@@ -1256,7 +1346,7 @@ func (cl *Client) runReceivedConn(c *PeerConn, release
+@@ -1256,7 +1356,7 @@ func (cl *Client) runReceivedConn(c *PeerConn, release
  func (cl *Client) runReceivedConn(c *PeerConn, releaseHandshake func()) {
  	err := c.conn.SetDeadline(time.Now().Add(cl.config.HandshakesTimeout))
  	if err != nil {
@@ -483,7 +493,7 @@
  	}
  	t, err := cl.receiveHandshakes(c)
  	releaseHandshake()
-@@ -1315,6 +1405,7 @@ func (t *Torrent) runHandshookConn(pc *PeerConn) error
+@@ -1315,6 +1415,7 @@ func (t *Torrent) runHandshookConn(pc *PeerConn) error
  		t.logger.Levelf(log.Debug, "local and remote peer ids are the same")
  		return nil
  	}
@@ -491,7 +501,7 @@
  	pc.r = deadlineReader{pc.conn, pc.r}
  	completedHandshakeConnectionFlags.Add(pc.connectionFlags(), 1)
  	if connIsIpv6(pc.conn) {
-@@ -1331,6 +1422,9 @@ func (t *Torrent) runHandshookConn(pc *PeerConn) error
+@@ -1331,6 +1432,9 @@ func (t *Torrent) runHandshookConn(pc *PeerConn) error
  	pc.startMessageWriter()
  	pc.sendInitialMessages()
  	pc.initUpdateRequestsTimer()
@@ -501,18 +511,18 @@
  
  	for _, cb := range pc.callbacks.StatusUpdated {
  		cb(StatusUpdatedEvent{
-@@ -1533,6 +1627,10 @@ func (cl *Client) badPeerIPPort(ip net.IP, port int) b
+@@ -1533,6 +1637,10 @@ func (cl *Client) badPeerIPPort(ip net.IP, port int) b
  		panic(ip)
  	}
  	if _, ok := cl.badPeerIPs[ipAddr]; ok {
 +		return true
 +	}
 +	// Check explicit string-keyed ban set (no normalization issues)
-+	if _, ok := bannedIPs.Load(ip.String()); ok {
++	if cl.isExplicitlyBanned(ip.String()) {
  		return true
  	}
  	return false
-@@ -1574,6 +1672,8 @@ func (cl *Client) newTorrentOpt(opts AddTorrentOpts) (
+@@ -1574,6 +1682,8 @@ func (cl *Client) newTorrentOpt(opts AddTorrentOpts) (
  			},
  		},
  		conns: make(map[*PeerConn]struct{}, 2*cl.config.EstablishedConnsPerTorrent),
@@ -521,7 +531,7 @@
  
  		storageOpener:       storageClient,
  		maxEstablishedConns: cl.config.EstablishedConnsPerTorrent,
-@@ -1960,7 +2060,7 @@ func (cl *Client) newDownloadRateLimitedReader(r io.Re
+@@ -1960,7 +2070,7 @@ func (cl *Client) newDownloadRateLimitedReader(r io.Re
  }
  
  func (cl *Client) newDownloadRateLimitedReader(r io.Reader) io.Reader {
@@ -1913,7 +1923,7 @@
  		// chunk status (such as the haveChunk call above) to have to check all the various other
 --- /dev/null
 +++ b/vendor/anacrolix-torrent/peer_ban.go
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,89 @@
 +package torrent
 +
 +import (
@@ -1921,54 +1931,85 @@
 +	"sync/atomic"
 +)
 +
-+// Explicit IP ban set, keyed by IP string.
++// clientPeerBans holds per-client explicit IP ban state.
 +// Unlike badPeerIPs (netip.Addr), string keys avoid IPv4/IPv6 normalization mismatches.
 +// Populated either immediately (certain attribution: sole dirtier of a piece) or once a peer
 +// accumulates >= badPeerThreshold corrupt pieces (uncertain attribution: multi-dirtier) -
 +// badPeerThreshold is defined at its call site in torrent.go, not here.
-+var bannedIPs sync.Map
++type clientPeerBans struct {
++	bannedIPs sync.Map
++	// onBan, when set, is invoked once per newly banned IP (used by the TorrentDB layer to
++	// persist bans). Set at startup before the client connects; called from a goroutine.
++	onBan atomic.Pointer[func(string)]
++}
 +
-+// onBan, when set, is invoked once per newly banned IP (used by the TorrentDB layer to
-+// persist bans). Set at startup before the client connects; called from a goroutine.
-+var onBan atomic.Pointer[func(string)]
++// clientBlocklistStats holds per-client IP blocklist rejection statistics.
++type clientBlocklistStats struct {
++	ipBlocklistRejections atomic.Uint64
++	ipBlocklistIPs        sync.Map
++	ipBlocklistDistinct   atomic.Uint64
++	ipBlocklistByRange    sync.Map
++}
 +
-+// SetOnBan registers the new-ban callback. Call before the client starts.
-+func SetOnBan(f func(ip string)) {
++// SetOnBan registers the new-ban callback for this client. Call before the client connects.
++func (cl *Client) SetOnBan(f func(ip string)) {
++	if cl == nil {
++		return
++	}
 +	if f == nil {
-+		onBan.Store(nil)
++		cl.onBan.Store(nil)
 +	} else {
-+		onBan.Store(&f)
++		cl.onBan.Store(&f)
 +	}
 +}
 +
-+func notifyBan(ip string) {
-+	if fp := onBan.Load(); fp != nil && *fp != nil {
++func (cl *Client) notifyBan(ip string) {
++	if cl == nil {
++		return
++	}
++	if fp := cl.onBan.Load(); fp != nil && *fp != nil {
 +		go (*fp)(ip)
 +	}
 +}
 +
-+// LoadBans seeds the ban set from persisted state without firing the callback.
-+func LoadBans(ips []string) {
++func (cl *Client) isExplicitlyBanned(ip string) bool {
++	if cl == nil {
++		return false
++	}
++	_, ok := cl.bannedIPs.Load(ip)
++	return ok
++}
++
++// LoadBans seeds the client's ban set from persisted state without firing the callback.
++func (cl *Client) LoadBans(ips []string) {
++	if cl == nil {
++		return
++	}
 +	for _, ip := range ips {
-+		bannedIPs.Store(ip, struct{}{})
++		cl.bannedIPs.Store(ip, struct{}{})
 +	}
 +}
 +
-+// BannedCount returns the number of banned IPs (persisted + current session).
-+func BannedCount() int {
++// BannedCount returns the number of banned IPs on this client (persisted + current session).
++func (cl *Client) BannedCount() int {
++	if cl == nil {
++		return 0
++	}
 +	n := 0
-+	bannedIPs.Range(func(_, _ any) bool {
++	cl.bannedIPs.Range(func(_, _ any) bool {
 +		n++
 +		return true
 +	})
 +	return n
 +}
 +
-+// ResetBans clears all banned IPs.
-+// Used by E2E test harnesses to guarantee isolation between subtests.
-+func ResetBans() {
-+	bannedIPs.Range(func(k, _ any) bool {
-+		bannedIPs.Delete(k)
++// ResetBans clears all banned IPs on this client.
++func (cl *Client) ResetBans() {
++	if cl == nil {
++		return
++	}
++	cl.bannedIPs.Range(func(k, _ any) bool {
++		cl.bannedIPs.Delete(k)
 +		return true
 +	})
 +}
@@ -2787,7 +2828,7 @@
  	p.updateRequestsWithReason(p.needRequestUpdate)
  }
  
-@@ -424,60 +482,90 @@ func (p *PeerConn) applyRequestState(next desiredReque
+@@ -424,60 +482,91 @@ func (p *PeerConn) applyRequestState(next desiredReque
  
  	t := p.t
  	originalRequestCount := current.Requests.GetCardinality()
@@ -2871,6 +2912,7 @@
 -			// on the wire; see ClientConfig.StealRequestGrace.
 -			if !t.stealRequestGraceElapsed(req) {
 -				continue
++			t.requestsStolenCount.Add(1)
 +			torrent.Add("requests stolen", 1)
 +			if urgent {
 +				torrent.Add("requests stolen urgent", 1)
@@ -2906,7 +2948,7 @@
  	}
  	newPeakRequests := maxRequests(current.Requests.GetCardinality() - originalRequestCount)
  	// log.Printf(
-@@ -486,21 +574,6 @@ func (p *PeerConn) applyRequestState(next desiredReque
+@@ -486,21 +575,6 @@ func (p *PeerConn) applyRequestState(next desiredReque
  	p.peakRequests = newPeakRequests
  }
  
@@ -3088,7 +3130,7 @@
  
 --- /dev/null
 +++ b/vendor/anacrolix-torrent/strata_hedge.go
-@@ -0,0 +1,689 @@
+@@ -0,0 +1,694 @@
 +package torrent
 +
 +import (
@@ -3115,6 +3157,10 @@
 +
 +func (t *Torrent) HedgeTriggerCount() int64 {
 +	return t.hedgeTriggerCount.Load()
++}
++
++func (t *Torrent) RequestsStolenCount() int64 {
++	return t.requestsStolenCount.Load()
 +}
 +
 +func (t *Torrent) HedgeCircuitOpen() bool {
@@ -3284,6 +3330,7 @@
 +		holder.lastStuckPiece = pieceIdx
 +		t.cancelRequest(r)
 +		_, _ = candidate.request(r)
++		t.requestsStolenCount.Add(1)
 +		torrent.Add("requests stolen", 1)
 +		torrent.Add("requests stolen urgent", 1)
 +		rescued++
@@ -4636,11 +4683,10 @@
  	"text/tabwriter"
  	"time"
  	"unique"
-@@ -96,6 +97,53 @@ type Torrent struct {
- 	infoHashV2 g.Option[infohash_v2.T]
+@@ -97,6 +98,54 @@ type Torrent struct {
  
  	pieces []pieceState
-+
+ 
 +	// swarmStartedAt records when streaming deadlines or elevated piece priorities were first set,
 +	// used to calculate the swarm cold-start grace period.
 +	swarmStartedAt time.Time
@@ -4665,6 +4711,7 @@
 +	hedgeWindowStart       atomic.Int64
 +	hedgeWindowCount       atomic.Int64
 +	hedgeTriggerCount      atomic.Int64
++	requestsStolenCount    atomic.Int64
 +
 +	// Per-torrent download rate limiter, always non-nil (rate.Inf = unlimited).
 +	// Layered independently on top of ClientConfig.DownloadRateLimiter.
@@ -4687,10 +4734,11 @@
 +
 +	// parolePieces tracks pieces currently isolated to a single peer after repeated multi-dirtier hash failures.
 +	parolePieces map[pieceIndex]struct{}
- 
++
  	// The order pieces are requested if there's no stronger reason like availability or priority.
  	pieceRequestOrder []int
-@@ -456,6 +504,18 @@ func (t *Torrent) makePieces() {
+ 	// Values are the piece indices that changed.Ø
+@@ -456,6 +505,18 @@ func (t *Torrent) makePieces() {
  	for i := range t.pieces {
  		beginFile = pieceFirstFileIndex(t.piece(i).torrentBeginOffset(), files, beginFile)
  		t.pieces[i].beginFile = int32(beginFile)
@@ -4709,7 +4757,7 @@
  	}
  }
  
-@@ -1227,6 +1287,10 @@ func (t *Torrent) close(wg *sync.WaitGroup) {
+@@ -1227,6 +1288,10 @@ func (t *Torrent) close(wg *sync.WaitGroup) {
  	t.deferUpdateRegularTrackerAnnouncing()
  	t.closedCtxCancel(errTorrentClosed)
  	t.getInfoCtxCancel(errTorrentClosed)
@@ -4720,7 +4768,7 @@
  	for _, f := range t.onClose {
  		f()
  	}
-@@ -1730,9 +1794,13 @@ func (t *Torrent) updatePiecePriority(piece pieceIndex
+@@ -1730,9 +1795,13 @@ func (t *Torrent) updatePiecePriority(piece pieceIndex
  }
  
  func (t *Torrent) updatePiecePriority(piece pieceIndex, reason updateRequestReason) {
@@ -4737,7 +4785,7 @@
  	}
  }
  
-@@ -1873,6 +1941,11 @@ func (t *Torrent) openNewConns() (initiated int) {
+@@ -1873,6 +1942,11 @@ func (t *Torrent) openNewConns() (initiated int) {
  		}
  		p := t.peers.PopMax()
  		numPeers--
@@ -4749,7 +4797,7 @@
  		if numPeers == t.cl.config.TorrentPeersLowWater {
  			t.deferUpdateRegularTrackerAnnouncing()
  		}
-@@ -1915,6 +1988,9 @@ func (t *Torrent) setCachedPieceCompletionFromStorage(
+@@ -1915,6 +1989,9 @@ func (t *Torrent) setCachedPieceCompletionFromStorage(
  	if uncached.Err != nil {
  		t.slogger().Error("error getting piece completion", "err", uncached.Err)
  		t.disallowDataDownloadLocked()
@@ -4759,7 +4807,7 @@
  	}
  	return t.setCachedPieceCompletion(piece, g.OptionFromTuple(uncached.Complete, uncached.Ok))
  }
-@@ -2132,6 +2208,8 @@ func (t *Torrent) deletePeerConn(c *PeerConn) (ret boo
+@@ -2132,6 +2209,8 @@ func (t *Torrent) deletePeerConn(c *PeerConn) (ret boo
  	}
  	torrent.Add("deleted connections", 1)
  	c.deleteAllRequests("Torrent.deletePeerConn")
@@ -4768,7 +4816,7 @@
  	if len(t.conns) == 0 {
  		panicif.NotZero(len(t.requestState))
  	}
-@@ -2706,9 +2784,6 @@ func (t *Torrent) newConnsAllowed() bool {
+@@ -2706,9 +2785,6 @@ func (t *Torrent) newConnsAllowed() bool {
  	if t.closed.IsSet() {
  		return false
  	}
@@ -4778,7 +4826,7 @@
  	if t.needData() {
  		return true
  	}
-@@ -2808,6 +2883,8 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
+@@ -2808,6 +2884,8 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
  	}()
  
  	if passed {
@@ -4787,7 +4835,7 @@
  		t.incrementPiecesDirtiedStats(p, (*ConnStats).incrementPiecesDirtiedGood)
  		t.clearPieceTouchers(piece)
  		// Piece.Storage reads piece state (notably the v2 hash, which Piece.setV2Hash can write
-@@ -2827,10 +2904,14 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
+@@ -2827,10 +2905,14 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
  		t.pendAllChunkSpecs(piece)
  		t.setPieceCompletion(piece, g.Some(true))
  	} else {
@@ -4802,7 +4850,7 @@
  
  			bannableTouchers := make([]*Peer, 0, len(s.dirtiers))
  			for c := range s.dirtiers {
-@@ -2858,6 +2939,9 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
+@@ -2858,6 +2940,9 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
  				c := bannableTouchers[0]
  				if len(bannableTouchers) != 1 {
  					t.logger.Levelf(log.Debug, "would have banned %v for touching piece %v after failed piece check", c.remoteIp(), piece)
@@ -4812,18 +4860,18 @@
  				} else {
  					// Turns out it's still useful to ban peers like this because if there's only a
  					// single peer for a piece, and we never progress that piece to completion, we
-@@ -2868,11 +2952,20 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
+@@ -2868,11 +2953,20 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
  						"piece", piece,
  						"peer", c)
  					c.providedBadData()
 -					// TODO: Check if we now have no available peers for pieces we want.
 +					if ip := c.remoteIp(); ip != nil {
 +						ipStr := ip.String()
-+						if _, alreadyBanned := bannedIPs.LoadOrStore(ipStr, struct{}{}); !alreadyBanned {
++						if _, alreadyBanned := t.cl.bannedIPs.LoadOrStore(ipStr, struct{}{}); !alreadyBanned {
 +							t.logger.Levelf(log.Warning,
 +								"[AdaptiveShield] evicting peer %v: sole dirtier of piece %v — ban applied",
 +								ipStr, piece)
-+							notifyBan(ipStr)
++							t.cl.notifyBan(ipStr)
 +						}
 +					}
  				}
@@ -4834,7 +4882,7 @@
  		// This pattern is copied from MarkComplete above. Note the pattern.
  		storagePiece := p.Storage()
  		t.cl.unlock()
-@@ -2885,6 +2978,9 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
+@@ -2885,6 +2979,9 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed
  		if t.closed.IsSet() {
  			return
  		}
@@ -4844,22 +4892,22 @@
  		t.onIncompletePiece(piece)
  		// Set it directly without querying storage again. It makes no difference if the lock is
  		// held since it can be clobbered right after again anyway. This comes after inCompletePiece
-@@ -3050,7 +3146,13 @@ func (t *Torrent) finishHash(index pieceIndex) {
+@@ -3050,7 +3147,13 @@ func (t *Torrent) finishHash(index pieceIndex) {
  		if len(failedPeers) > 0 {
  			for peer := range failedPeers {
  				t.cl.banPeerIP(peer.AsSlice())
 -				t.slogger().Info("smart banned peer", "peer", peer, "piece", index)
 +				ipStr := peer.Unmap().String()
-+				if _, alreadyBanned := bannedIPs.LoadOrStore(ipStr, struct{}{}); !alreadyBanned {
++				if _, alreadyBanned := t.cl.bannedIPs.LoadOrStore(ipStr, struct{}{}); !alreadyBanned {
 +					t.logger.Levelf(log.Warning,
 +						"[AdaptiveShield] smart banned peer %v for piece %v — ban applied",
 +						ipStr, index)
-+					notifyBan(ipStr)
++					t.cl.notifyBan(ipStr)
 +				}
  			}
  			t.dropBannedPeers()
  		}
-@@ -3403,7 +3505,8 @@ func (t *Torrent) addWebSeed(url string, opts ...AddWe
+@@ -3403,7 +3506,8 @@ func (t *Torrent) addWebSeed(url string, opts ...AddWe
  	ws.client.ResponseBodyWrapper = func(r io.Reader, interrupt func()) io.Reader {
  		// Make sure to rate limit *after* idle timing.
  		r = newIdleTimeoutReader(r, 30*time.Second, interrupt)
@@ -4869,7 +4917,7 @@
  	}
  	g.MakeMapWithCap(&ws.activeRequests, ws.client.MaxRequests)
  	ws.locker = t.cl.locker()
-@@ -4068,3 +4171,4 @@ func (t *Torrent) progressUnitFloat() float64 {
+@@ -4068,3 +4172,4 @@ func (t *Torrent) progressUnitFloat() float64 {
  	}
  	return 1 - float64(t.bytesMissingLocked())/float64(t.info.TotalLength())
  }

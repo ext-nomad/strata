@@ -348,3 +348,33 @@ func TestSetDefaultOutput(t *testing.T) {
 		t.Fatalf("expected nil reset to restore non-nil default output")
 	}
 }
+
+func TestLoggerChild(t *testing.T) {
+	var explicitBuf, defaultBuf bytes.Buffer
+	prev := SetDefaultOutput(&defaultBuf)
+	defer SetDefaultOutput(prev)
+
+	parent := New("Parent", &explicitBuf)
+	child := parent.Child("Playback")
+	child.Infof("hello child")
+	if !strings.Contains(explicitBuf.String(), "hello child") || !strings.Contains(explicitBuf.String(), "[Playback--]") {
+		t.Fatalf("expected child log in explicitBuf with Playback module, got %q", explicitBuf.String())
+	}
+	if defaultBuf.Len() != 0 {
+		t.Fatalf("expected child with explicit parent writer not to touch default output, got %q", defaultBuf.String())
+	}
+
+	var nilParent *Logger
+	fallbackChild := nilParent.Child("Sub")
+	fallbackChild.Infof("hello default")
+	if !strings.Contains(defaultBuf.String(), "hello default") {
+		t.Fatalf("expected nil parent child to write to default output, got %q", defaultBuf.String())
+	}
+
+	defaultParent := New("DefParent")
+	defaultChild := defaultParent.Child("Sub2")
+	defaultChild.Infof("hello default 2")
+	if !strings.Contains(defaultBuf.String(), "hello default 2") {
+		t.Fatalf("expected default parent child to write to default output, got %q", defaultBuf.String())
+	}
+}

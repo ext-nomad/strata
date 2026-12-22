@@ -12,6 +12,7 @@ import (
 )
 
 func TestE2E_Promotion_ProbesVsSteadyPlayer(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		// Size must exceed WarmMaxLeadBytes (64 MB) and steady leadLimit (88 MB) so the pump
 		// stays active rather than reaching EOF during organic promotion.
@@ -94,6 +95,7 @@ func TestE2E_Promotion_ProbesVsSteadyPlayer(t *testing.T) {
 }
 
 func TestE2E_Promotion_BulkRateGuardBlocksFfmpeg(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		// BulkRateThreshold for 256 MB is 5 MB/s (BulkRateMinBytesPerSec).
 		// We read 120 MB in 30 chunks of 4 MB with time.Sleep(100ms):
@@ -134,6 +136,7 @@ func TestE2E_Promotion_BulkRateGuardBlocksFfmpeg(t *testing.T) {
 }
 
 func TestE2E_Promotion_ProbeFailFastOnDeadSwarm(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		media := e2e.NewMedia("dead_swarm", 64*1024*1024, 1024*1024)
 		env := e2e.NewEnv(t, e2e.Config{TotalMemoryMB: 256})
@@ -198,6 +201,7 @@ func TestE2E_Promotion_ProbeFailFastOnDeadSwarm(t *testing.T) {
 // (from different torrents, another file in the same torrent, and a deep offset on the live file)
 // do not burn L2 cache budget, do not spin up extra pumps, and do not request middle pieces during head/tail probes.
 func TestE2E_Scans_ParallelIsolationAndL2Footprint(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		env := e2e.NewEnv(t, e2e.Config{
 			TotalMemoryMB: 256,

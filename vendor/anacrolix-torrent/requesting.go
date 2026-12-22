@@ -542,6 +542,7 @@ func (p *PeerConn) applyRequestState(next desiredRequestState) {
 					continue
 				}
 			}
+			t.requestsStolenCount.Add(1)
 			torrent.Add("requests stolen", 1)
 			if urgent {
 				torrent.Add("requests stolen urgent", 1)

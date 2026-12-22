@@ -129,6 +129,9 @@ type Client struct {
 	announceCooldownMu sync.Mutex
 	announceFails      map[string]int
 	announceCooldown   map[string]time.Time
+
+	clientPeerBans
+	clientBlocklistStats
 }
 
 type clientWebseedState struct {
@@ -682,21 +685,17 @@ func (w *swappableIPBlocklist) NumRanges() int {
 
 const maxTrackedBlockedIPs = 65536
 
-var (
-	ipBlocklistRejections atomic.Uint64
-	ipBlocklistIPs        sync.Map
-	ipBlocklistDistinct   atomic.Uint64
-	ipBlocklistByRange    sync.Map
-)
-
 type BlockedRange struct {
 	Description string `json:"description"`
 	IPs         uint64 `json:"ips"`
 }
 
-func IPBlocklistTopRanges(n int) []BlockedRange {
+func (cl *Client) IPBlocklistTopRanges(n int) []BlockedRange {
+	if cl == nil {
+		return nil
+	}
 	var out []BlockedRange
-	ipBlocklistByRange.Range(func(k, v any) bool {
+	cl.ipBlocklistByRange.Range(func(k, v any) bool {
 		out = append(out, BlockedRange{k.(string), v.(*atomic.Uint64).Load()})
 		return true
 	})
@@ -707,8 +706,19 @@ func IPBlocklistTopRanges(n int) []BlockedRange {
 	return out
 }
 
-func IPBlocklistRejections() uint64  { return ipBlocklistRejections.Load() }
-func IPBlocklistDistinctIPs() uint64 { return ipBlocklistDistinct.Load() }
+func (cl *Client) IPBlocklistRejections() uint64 {
+	if cl == nil {
+		return 0
+	}
+	return cl.ipBlocklistRejections.Load()
+}
+
+func (cl *Client) IPBlocklistDistinctIPs() uint64 {
+	if cl == nil {
+		return 0
+	}
+	return cl.ipBlocklistDistinct.Load()
+}
 
 func (cl *Client) ipBlockRange(ip net.IP) (r iplist.Range, blocked bool) {
 	if cl.ipBlockList == nil {
@@ -716,12 +726,12 @@ func (cl *Client) ipBlockRange(ip net.IP) (r iplist.Range, blocked bool) {
 	}
 	r, blocked = cl.ipBlockList.Lookup(ip)
 	if blocked {
-		ipBlocklistRejections.Add(1)
+		cl.ipBlocklistRejections.Add(1)
 		ipKey := ip.String()
-		if _, seen := ipBlocklistIPs.Load(ipKey); !seen && ipBlocklistDistinct.Load() < maxTrackedBlockedIPs {
-			if _, loaded := ipBlocklistIPs.LoadOrStore(ipKey, struct{}{}); !loaded {
-				ipBlocklistDistinct.Add(1)
-				c, _ := ipBlocklistByRange.LoadOrStore(r.Description, new(atomic.Uint64))
+		if _, seen := cl.ipBlocklistIPs.Load(ipKey); !seen && cl.ipBlocklistDistinct.Load() < maxTrackedBlockedIPs {
+			if _, loaded := cl.ipBlocklistIPs.LoadOrStore(ipKey, struct{}{}); !loaded {
+				cl.ipBlocklistDistinct.Add(1)
+				c, _ := cl.ipBlocklistByRange.LoadOrStore(r.Description, new(atomic.Uint64))
 				c.(*atomic.Uint64).Add(1)
 			}
 		}
@@ -1630,7 +1640,7 @@ func (cl *Client) badPeerIPPort(ip net.IP, port int) bool {
 		return true
 	}
 	// Check explicit string-keyed ban set (no normalization issues)
-	if _, ok := bannedIPs.Load(ip.String()); ok {
+	if cl.isExplicitlyBanned(ip.String()) {
 		return true
 	}
 	return false

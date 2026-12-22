@@ -2,21 +2,86 @@ package e2e_test
 
 import (
 	"context"
+	"flag"
 	"fmt"
+	"os"
+	"runtime/debug"
+	"strconv"
 	"testing"
 	"time"
 
 	"strata/test/e2e"
 )
 
+const (
+	maxDefaultE2EParallel = 6
+	defaultE2EMemLimit    = 1536 << 20
+)
+
+func capDefaultParallel(maxParallel int) {
+	explicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "test.parallel" {
+			explicit = true
+		}
+	})
+	if explicit {
+		return
+	}
+	f := flag.Lookup("test.parallel")
+	if f == nil {
+		return
+	}
+	cur, err := strconv.Atoi(f.Value.String())
+	if err != nil || cur <= maxParallel {
+		return
+	}
+	_ = flag.Set("test.parallel", strconv.Itoa(maxParallel))
+}
+
+func TestMain(m *testing.M) {
+	flag.Parse()
+	capDefaultParallel(maxDefaultE2EParallel)
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(defaultE2EMemLimit)
+	}
+	if !testing.Verbose() && os.Getenv("STRATA_TEST_LOGS") != "1" {
+		e2e.SilenceDefaultLogs()
+	}
+	os.Exit(m.Run())
+}
+
 func waitForZeroLeak(t *testing.T, env *e2e.Env, hash string) {
 	t.Helper()
 	var snap e2e.Snapshot
-	for i := 0; i < 200; i++ {
-		time.Sleep(time.Second)
+	check := func() bool {
 		snap = env.Snapshot(hash)
-		if snap.ActivePumps == 0 && snap.SlotsUsed == 0 && snap.L1UsedBytes == 0 &&
-			snap.L1Playheads == 0 && snap.ActiveTorrents == 0 && snap.LiveHandles == 0 {
+		return snap.ActivePumps == 0 && snap.SlotsUsed == 0 && snap.L1UsedBytes == 0 &&
+			snap.L1Playheads == 0 && snap.ActiveTorrents == 0 && snap.LiveHandles == 0
+	}
+	if check() {
+		return
+	}
+	const maxWait = 200 * time.Second
+	var elapsed time.Duration
+	for elapsed < maxWait {
+		var step time.Duration
+		switch {
+		case elapsed < 100*time.Millisecond:
+			step = 100 * time.Millisecond
+		case elapsed < time.Second:
+			step = 500 * time.Millisecond
+		case elapsed < 10*time.Second:
+			step = time.Second
+		default:
+			step = 5 * time.Second
+		}
+		if elapsed+step > maxWait {
+			step = maxWait - elapsed
+		}
+		time.Sleep(step)
+		elapsed += step
+		if check() {
 			return
 		}
 	}
@@ -88,11 +153,11 @@ func mustOpenFile(t *testing.T, ctx context.Context, env *e2e.Env, media *e2e.Me
 
 func mustRead(t *testing.T, ctx context.Context, h *e2e.Handle, media *e2e.Media, off, length int64) {
 	t.Helper()
-	buf, err := h.ReadRange(ctx, off, length)
+	badOff, err := h.VerifyReadRange(ctx, media, off, length)
 	if err != nil {
 		t.Fatalf("ReadRange(off=%d, len=%d) failed: %v", off, length, err)
 	}
-	if badOff, ok := media.VerifyRange(buf, off); !ok {
+	if badOff >= 0 {
 		t.Fatalf("VerifyRange(off=%d, len=%d) failed at offset %d", off, length, badOff)
 	}
 }

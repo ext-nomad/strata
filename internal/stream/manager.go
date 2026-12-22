@@ -139,7 +139,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 		m.playback = NewRegistry(
 			WithTailProbeFunc(m.IsTailProbe),
 			WithInferredPauseCallback(m.metrics.CountInferredPause),
-			WithLogger(logging.New("Playback")),
+			WithLogger(logger.Child("Playback")),
 		)
 	}
 

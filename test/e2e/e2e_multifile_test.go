@@ -10,6 +10,7 @@ import (
 )
 
 func TestE2E_MultiFile_SharedHashProtection(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		media1 := e2e.NewMedia("shared_hash", 64*1024*1024, 1024*1024)
 		media2 := media1.WithFileID(2)
@@ -67,6 +68,7 @@ func TestE2E_MultiFile_SharedHashProtection(t *testing.T) {
 }
 
 func TestE2E_MultiFile_SharedHashPriorityHandoff(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		media1 := e2e.NewMedia("shared_hash_handoff", 64*1024*1024, 1024*1024)
 		media2 := media1.WithFileID(2)
@@ -128,6 +130,7 @@ func TestE2E_MultiFile_SharedHashPriorityHandoff(t *testing.T) {
 }
 
 func TestE2E_MultiFile_ActiveBeatsPausedDeadlines(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const (
 			fileSize = 128 * 1024 * 1024

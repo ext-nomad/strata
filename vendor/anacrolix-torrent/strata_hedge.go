@@ -26,6 +26,10 @@ func (t *Torrent) HedgeTriggerCount() int64 {
 	return t.hedgeTriggerCount.Load()
 }
 
+func (t *Torrent) RequestsStolenCount() int64 {
+	return t.requestsStolenCount.Load()
+}
+
 func (t *Torrent) HedgeCircuitOpen() bool {
 	return t.hedgeCircuitOpen.Load()
 }
@@ -193,6 +197,7 @@ func (t *Torrent) rescueStuckNowRequests(now time.Time) {
 		holder.lastStuckPiece = pieceIdx
 		t.cancelRequest(r)
 		_, _ = candidate.request(r)
+		t.requestsStolenCount.Add(1)
 		torrent.Add("requests stolen", 1)
 		torrent.Add("requests stolen urgent", 1)
 		rescued++

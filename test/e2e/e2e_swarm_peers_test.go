@@ -13,7 +13,9 @@ import (
 )
 
 func TestE2E_Swarm_PEXChurnAndIncomingCooldown(t *testing.T) {
+	t.Parallel()
 	t.Run("NoChurnWithoutSlotPressure", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			media := e2e.NewMedia("pex_no_churn_pressure", 64*1024*1024, 2*1024*1024)
 			env := e2e.NewEnv(t, e2e.Config{
@@ -60,6 +62,7 @@ func TestE2E_Swarm_PEXChurnAndIncomingCooldown(t *testing.T) {
 	})
 
 	t.Run("ChurnUnderSlotPressureAndCooldown", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			media := e2e.NewMedia("pex_churn_cooldown", 64*1024*1024, 2*1024*1024)
 			env := e2e.NewEnv(t, e2e.Config{
@@ -135,7 +138,9 @@ func TestE2E_Swarm_PEXChurnAndIncomingCooldown(t *testing.T) {
 }
 
 func TestE2E_Swarm_OutlierEjectAndSoleSourceGuard(t *testing.T) {
+	t.Parallel()
 	t.Run("SoleSourceGuard", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			media := e2e.NewMedia("outlier_sole_source", 256*1024*1024, 2*1024*1024)
 			env := e2e.NewEnv(t, e2e.Config{
@@ -211,6 +216,7 @@ func TestE2E_Swarm_OutlierEjectAndSoleSourceGuard(t *testing.T) {
 	})
 
 	t.Run("OutlierEjected", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			media := e2e.NewMedia("outlier_ejected", 512*1024*1024, 2*1024*1024)
 			env := e2e.NewEnv(t, e2e.Config{
@@ -323,6 +329,7 @@ func TestE2E_Swarm_OutlierEjectAndSoleSourceGuard(t *testing.T) {
 var blocklistSubnetSeq atomic.Int32
 
 func TestE2E_Swarm_SwappableIPBlocklist(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		octet := 100 + int(blocklistSubnetSeq.Add(1))%150
 		media := e2e.NewMedia("swappable_blocklist", 64*1024*1024, 2*1024*1024)
@@ -397,6 +404,7 @@ func TestE2E_Swarm_SwappableIPBlocklist(t *testing.T) {
 }
 
 func TestE2E_Swarm_BackpressureNoFalseDrops(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		media := e2e.NewMedia("backpressure_no_false_drops", 256*1024*1024, 2*1024*1024)
 		env := e2e.NewEnv(t, e2e.Config{TotalMemoryMB: 256})

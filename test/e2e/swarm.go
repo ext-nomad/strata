@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"net"
 	"sync"
@@ -278,6 +279,7 @@ func (s *Swarm) SpawnPeer(opts PeerOptions) *Peer {
 	clientCfg.DownloadRateLimiter = rate.NewLimiter(rate.Inf, 512*1024)
 	clientCfg.DialRateLimiter = rate.NewLimiter(rate.Inf, 128)
 	clientCfg.DefaultStorage = stor
+	clientCfg.Slogger = slog.New(slog.DiscardHandler)
 
 	client, err := torrent.NewClient(clientCfg)
 	if err != nil {

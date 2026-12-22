@@ -11,7 +11,9 @@ import (
 )
 
 func TestE2E_Swarm_RequestStealing(t *testing.T) {
+	t.Parallel()
 	t.Run("AdaptiveGrace", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			media := e2e.NewMedia("req_stealing", 64*1024*1024, 2*1024*1024)
 			env := e2e.NewEnv(t, e2e.Config{TotalMemoryMB: 256})
@@ -70,6 +72,7 @@ func TestE2E_Swarm_RequestStealing(t *testing.T) {
 	})
 
 	t.Run("TimerWakeup", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			media := e2e.NewMedia("peer_wakes_steal_grace", 64*1024*1024, 2*1024*1024)
 			env := e2e.NewEnv(t, e2e.Config{
@@ -153,7 +156,9 @@ func TestE2E_Swarm_RequestStealing(t *testing.T) {
 }
 
 func TestE2E_Swarm_TailHedging(t *testing.T) {
+	t.Parallel()
 	t.Run("Fires", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			media := e2e.NewMedia("tail_hedge_fires", 64*1024*1024, 2*1024*1024)
 			env := e2e.NewEnv(t, e2e.Config{
@@ -232,6 +237,7 @@ func TestE2E_Swarm_TailHedging(t *testing.T) {
 	})
 
 	t.Run("CircuitBreakerTrips", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			media := e2e.NewMedia("circuit_breaker_trips", 64*1024*1024, 2*1024*1024)
 			env := e2e.NewEnv(t, e2e.Config{
@@ -315,6 +321,7 @@ func TestE2E_Swarm_TailHedging(t *testing.T) {
 	})
 
 	t.Run("ClearedOnRetry", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			media := e2e.NewMedia("hedged_req_cleared_retry", 64*1024*1024, 2*1024*1024)
 			falseVal := false
@@ -401,6 +408,7 @@ func TestE2E_Swarm_TailHedging(t *testing.T) {
 	})
 
 	t.Run("PauseLargeLeadNoFalseTrip", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			const pieceLen = 8 * 1024 * 1024
 			const fileSize = 256 * 1024 * 1024
@@ -522,6 +530,7 @@ func TestE2E_Swarm_TailHedging(t *testing.T) {
 	})
 
 	t.Run("PostSeekNoFalseCircuitTrip", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			const pieceLen = 2 * 1024 * 1024
 			media := e2e.NewMedia("post_seek_no_false_cb", 256*1024*1024, pieceLen)
@@ -571,6 +580,7 @@ func TestE2E_Swarm_TailHedging(t *testing.T) {
 }
 
 func TestE2E_Swarm_StuckNowChunkRescuedAndDeadPeerEjectedUnderBraking(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const pieceLen = 4 * 1024 * 1024
 		media := e2e.NewMedia("stuck_now_braking", 256*1024*1024, pieceLen)

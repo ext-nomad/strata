@@ -128,7 +128,7 @@ func (e *Engine) AddTorrent(spec *torrent.TorrentSpec, title string) (*Torrent, 
 
 	e.saveTorrentDebounced(t)
 
-	logger.Printf("Torrent added: %s (%s)", title, hashHex)
+	e.log().Printf("Torrent added: %s (%s)", title, hashHex)
 	return t, nil
 }
 
@@ -451,7 +451,7 @@ func (e *Engine) Wake(ctx context.Context, magnetURL string, fileIdx int) error 
 		defer timer.Stop()
 
 		onMetadataTimeout := func() error {
-			logger.Printf("Metadata timeout for %s", hashHex)
+			e.log().Printf("Metadata timeout for %s", hashHex)
 			e.NotifyReachability(hashHex, false)
 			if t.releasePending.Swap(false) || !t.isPriority.Load() {
 				t.Close()

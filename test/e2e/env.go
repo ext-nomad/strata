@@ -3,7 +3,6 @@ package e2e
 import (
 	"bytes"
 	"context"
-	"expvar"
 	"fmt"
 	"io"
 	"log"
@@ -90,7 +89,6 @@ type Snapshot struct {
 	PendingPeers              int
 	HalfOpenPeers             int
 	BannedCount               int
-	PersistedBans             []string
 	RequestsStolen            int64
 	HedgeTriggers             int64
 	HedgeCircuitOpen          bool
@@ -167,6 +165,41 @@ func (h *Handle) ReadRange(ctx context.Context, off, length int64) ([]byte, erro
 	return buf[:total], nil
 }
 
+// VerifyReadRange reads length bytes starting at offset off in chunks up to
+// fuseReadChunk, reusing a single buffer and verifying each chunk against media.
+func (h *Handle) VerifyReadRange(ctx context.Context, media *Media, off, length int64) (int64, error) {
+	if length <= 0 {
+		return -1, nil
+	}
+	bufSize := int64(fuseReadChunk)
+	if length < bufSize {
+		bufSize = length
+	}
+	buf := make([]byte, bufSize)
+	var total int64
+	for total < length {
+		toRead := length - total
+		if toRead > bufSize {
+			toRead = bufSize
+		}
+		chunk := buf[:toRead]
+		n, err := h.ReadAt(ctx, chunk, off+total)
+		if n > 0 {
+			if badOff, ok := media.VerifyRange(chunk[:n], off+total); !ok {
+				return badOff, nil
+			}
+			total += int64(n)
+		}
+		if err != nil {
+			return -1, err
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return -1, nil
+}
+
 // Close closes the file handle.
 func (h *Handle) Close() error {
 	if h.closed.CompareAndSwap(false, true) {
@@ -235,21 +268,22 @@ func (b *testLogBuffer) String() string {
 	return b.buf.String()
 }
 
+// SilenceDefaultLogs redirects package-level loggers to io.Discard.
+// Call once from TestMain when verbose test logging is disabled.
+func SilenceDefaultLogs() {
+	logging.SetDefaultOutput(io.Discard)
+	log.SetOutput(io.Discard)
+}
+
 // NewEnv builds and starts an isolated E2E testing environment.
 func NewEnv(t *testing.T, cfg Config) *Env {
 	logBuf := &testLogBuffer{}
-	prevOut := logging.SetDefaultOutput(logBuf)
-	prevStd := log.Writer()
 	verboseLogs := testing.Verbose() || os.Getenv("STRATA_TEST_LOGS") == "1"
-	if !verboseLogs {
-		log.SetOutput(logBuf)
-	} else {
-		logging.SetDefaultOutput(io.MultiWriter(prevOut, logBuf))
-		log.SetOutput(io.MultiWriter(prevStd, logBuf))
+	var logOut io.Writer = logBuf
+	if verboseLogs {
+		logOut = io.MultiWriter(os.Stdout, logBuf)
 	}
 	t.Cleanup(func() {
-		logging.SetDefaultOutput(prevOut)
-		log.SetOutput(prevStd)
 		if t.Failed() && !verboseLogs {
 			if s := logBuf.String(); s != "" {
 				t.Logf("=== captured application logs ===\n%s", s)
@@ -292,7 +326,7 @@ func NewEnv(t *testing.T, cfg Config) *Env {
 	if dbURI == "" {
 		dbURI = fmt.Sprintf("file:e2e_%d?mode=memory&cache=shared", dbSeq.Add(1))
 	}
-	stateDB, err := metadb.New(dbURI, logging.New("E2EDB"))
+	stateDB, err := metadb.New(dbURI, logging.New("E2EDB", logOut))
 	if err != nil {
 		t.Fatalf("NewEnv: failed to init in-memory SQLite: %v", err)
 	}
@@ -361,9 +395,9 @@ func NewEnv(t *testing.T, cfg Config) *Env {
 		Store:          wiring.NewSQLiteTorrentStore(stateDB.TorrentRepository()),
 		BanStore:       stateDB,
 		BanMaxAge:      30 * 24 * time.Hour,
+		Logger:         logging.New("E2ESwarm", logOut),
 	})
 	swarmEng.SetUSMAParams(rewindGuardBytes, swarmReserveBytes)
-	torrent.ResetBans()
 	if err := swarmEng.Start(); err != nil {
 		_ = stateDB.Close()
 		t.Fatalf("NewEnv: failed to start swarm engine: %v", err)
@@ -378,12 +412,15 @@ func NewEnv(t *testing.T, cfg Config) *Env {
 		} else {
 			tempDir = t.TempDir()
 		}
-		diskWarmup = cache.NewWarmStore(cache.WarmOptions{Dir: tempDir})
+		diskWarmup = cache.NewWarmStore(cache.WarmOptions{
+			Dir:    tempDir,
+			Logger: logging.New("E2EWarm", logOut),
+		})
 	}
 
 	// 5. Caches and SwarmEngine wiring
 	baseChunk := int64(policy.DefaultChunkSize)
-	raCache := cache.NewRAM(baseChunk, fuseBudgetBytes, logging.New("E2EL1"))
+	raCache := cache.NewRAM(baseChunk, fuseBudgetBytes, logging.New("E2EL1", logOut))
 	twoLevelCache := cache.NewStore(raCache, diskWarmup)
 	twoLevelCache.SetRewindProtectionPct(cfg.RewindPct)
 
@@ -393,11 +430,14 @@ func NewEnv(t *testing.T, cfg Config) *Env {
 		Concurrency: cfg.MaxPumpSlots,
 		Cache:       twoLevelCache,
 		Swarm:       swarmEng,
+		Logger:      logging.New("E2EStream", logOut),
 	})
 	playbackRegistry := streamMgr.Playback()
 
 	// 6. FUSE Subsystem
-	tel := telemetry.New(telemetry.Options{})
+	tel := telemetry.New(telemetry.Options{
+		Logger: logging.New("E2ETTFF", logOut),
+	})
 	fuseFS := fuse.New(fuse.Config{
 		Telemetry:           tel,
 		ReadAheadBudget:     fuseBudgetBytes,
@@ -406,6 +446,7 @@ func NewEnv(t *testing.T, cfg Config) *Env {
 		Swarm:               swarmEng,
 		SessionManager:      streamMgr,
 		SequentialTolerance: 4 * 1024 * 1024,
+		Logger:              logging.New("E2EFUSE", logOut),
 		SessionFactory: wiring.NewSessionFactory(func() wiring.SessionRuntimeParams {
 			return wiring.SessionRuntimeParams{
 				ReadAheadBudget: fuseBudgetBytes,
@@ -417,12 +458,12 @@ func NewEnv(t *testing.T, cfg Config) *Env {
 		},
 	})
 
-	swarmEng.SetPieceCorruptionHandler(wiring.NewPieceCorruptionHandler(diskWarmup, twoLevelCache, fuseFS, streamMgr, swarmEng, logging.New("E2ECorrupt")))
+	swarmEng.SetPieceCorruptionHandler(wiring.NewPieceCorruptionHandler(diskWarmup, twoLevelCache, fuseFS, streamMgr, swarmEng, logging.New("E2ECorrupt", logOut)))
 	swarmEng.SetStrictEscalationHandler(wiring.NewStrictEscalationHandler(twoLevelCache, fuseFS, streamMgr))
 
 	// 7. Session release & Webhook Handler
 	wiring.BindSessionReleaseCallback(streamMgr, playbackRegistry, stateDB, swarmEng)
-	webhookHandler := wiring.NewPlaybackWebhookHandler(streamMgr, playbackRegistry, stateDB, swarmEng, diskWarmup, fuseFS, logging.New("E2EWebhook"))
+	webhookHandler := wiring.NewPlaybackWebhookHandler(streamMgr, playbackRegistry, stateDB, swarmEng, diskWarmup, fuseFS, logging.New("E2EWebhook", logOut))
 
 	env := &Env{
 		t:              t,
@@ -654,19 +695,6 @@ func (env *Env) SetResponsiveMode(enabled bool) {
 	}
 }
 
-func getExpvarTorrentInt(key string) int64 {
-	m := expvar.Get("torrent")
-	if m == nil {
-		return 0
-	}
-	if v := m.(*expvar.Map).Get(key); v != nil {
-		if iv, ok := v.(*expvar.Int); ok {
-			return iv.Value()
-		}
-	}
-	return 0
-}
-
 // Snapshot captures a strictly read-only point-in-time metric snapshot.
 func (env *Env) Snapshot(hash string) Snapshot {
 	snap := Snapshot{
@@ -717,6 +745,7 @@ func (env *Env) Snapshot(hash string) Snapshot {
 			snap.SwarmBraking = tor.IsSwarmBraking()
 			snap.ChurnTotal, _ = tor.PeerChurnCounts()
 			snap.EjectTotal = tor.PeerEjectCount()
+			snap.RequestsStolen = tor.RequestsStolenCount()
 		}
 	} else if env.swarmEng != nil {
 		for _, t := range env.swarmEng.ListTorrents() {
@@ -737,21 +766,20 @@ func (env *Env) Snapshot(hash string) Snapshot {
 				churn, _ := tor.PeerChurnCounts()
 				snap.ChurnTotal += churn
 				snap.EjectTotal += tor.PeerEjectCount()
+				snap.RequestsStolen += tor.RequestsStolenCount()
 			}
 		}
 	}
 
-	snap.RequestsStolen = getExpvarTorrentInt("requests stolen")
 	if env.swarmEng != nil {
 		snap.BannedCount = env.swarmEng.BannedCount()
-	}
-
-	snap.BlocklistRejections = int64(torrent.IPBlocklistRejections())
-	snap.BlocklistDistinctIPs = int64(torrent.IPBlocklistDistinctIPs())
-	topRanges := torrent.IPBlocklistTopRanges(10)
-	snap.BlocklistTopRanges = make([]string, len(topRanges))
-	for i, r := range topRanges {
-		snap.BlocklistTopRanges[i] = fmt.Sprintf("%s (%d)", r.Description, r.IPs)
+		snap.BlocklistRejections = int64(env.swarmEng.IPBlocklistRejections())
+		snap.BlocklistDistinctIPs = int64(env.swarmEng.IPBlocklistDistinctIPs())
+		topRanges := env.swarmEng.IPBlocklistTopRanges(10)
+		snap.BlocklistTopRanges = make([]string, len(topRanges))
+		for i, r := range topRanges {
+			snap.BlocklistTopRanges[i] = fmt.Sprintf("%s (%d)", r.Description, r.IPs)
+		}
 	}
 
 	if env.streamMgr != nil {
@@ -771,12 +799,6 @@ func (env *Env) Snapshot(hash string) Snapshot {
 			snap.ResponsiveActive = env.swarmEng.IsTorrentResponsive(hash)
 		} else {
 			snap.ResponsiveActive = env.swarmEng.IsResponsive()
-		}
-	}
-	if env.stateDB != nil {
-		if bans, err := env.stateDB.LoadPeerBans(30 * 24 * time.Hour); err == nil {
-			sort.Strings(bans)
-			snap.PersistedBans = bans
 		}
 	}
 	if env.streamMgr != nil && hash != "" {
@@ -831,7 +853,6 @@ func (env *Env) Close() {
 	if env.swarmEng != nil {
 		env.swarmEng.SetDownloadRateLimit(0)
 		_ = env.swarmEng.Close()
-		torrent.ResetBans()
 	}
 
 	if env.clientListener != nil {
@@ -854,6 +875,19 @@ func (env *Env) Close() {
 
 	time.Sleep(15 * time.Second)
 	synctest.Wait()
+}
+
+// PersistedBans returns sorted IP addresses persisted in the peer_bans SQLite table.
+func (env *Env) PersistedBans() []string {
+	if env == nil || env.stateDB == nil {
+		return nil
+	}
+	bans, err := env.stateDB.LoadPeerBans(30 * 24 * time.Hour)
+	if err != nil {
+		return nil
+	}
+	sort.Strings(bans)
+	return bans
 }
 
 // Logs returns the application logs captured for this test environment.

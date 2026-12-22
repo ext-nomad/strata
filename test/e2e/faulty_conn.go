@@ -20,18 +20,34 @@ type corruptRule struct {
 
 // FaultConfig defines fault rules injected into the peer connection.
 type FaultConfig struct {
-	mu                 sync.RWMutex
-	registrationDelay  time.Duration
-	latencyMap         map[int]time.Duration
-	corruptMap         map[int]*corruptRule
-	eofMap             map[int]*eofRule
-	stallMap           map[int]bool
-	dropMap            map[int]bool
-	pauseMap           map[int]chan struct{}
+	mu                sync.RWMutex
+	hasRules          atomic.Bool
+	registrationDelay time.Duration
+	latencyMap        map[int]time.Duration
+	corruptMap        map[int]*corruptRule
+	eofMap            map[int]*eofRule
+	stallMap          map[int]bool
+	dropMap           map[int]bool
+	pauseMap          map[int]chan struct{}
+
+	reqMu              sync.RWMutex
 	pieceRequestCounts map[int]int64
 
 	onFaultInjected func(faultType string, pieceIdx int)
 	onPieceServed   func(pieceIdx int, begin uint32, length int)
+}
+
+func (c *FaultConfig) updateHasRulesLocked() {
+	active := c.registrationDelay > 0 ||
+		len(c.latencyMap) > 0 ||
+		len(c.corruptMap) > 0 ||
+		len(c.eofMap) > 0 ||
+		len(c.stallMap) > 0 ||
+		len(c.dropMap) > 0 ||
+		len(c.pauseMap) > 0 ||
+		c.onFaultInjected != nil ||
+		c.onPieceServed != nil
+	c.hasRules.Store(active)
 }
 
 // NewFaultConfig constructs a new, thread-safe FaultConfig.
@@ -52,6 +68,7 @@ func (c *FaultConfig) SetRegistrationDelay(d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.registrationDelay = d
+	c.updateHasRulesLocked()
 }
 
 // ClearRegistrationDelay removes any artificial delay during metadata/handshake.
@@ -75,6 +92,7 @@ func (c *FaultConfig) SetPieceLatency(pieceIdx int, d time.Duration) {
 	} else {
 		c.latencyMap[pieceIdx] = d
 	}
+	c.updateHasRulesLocked()
 }
 
 // ClearPieceLatency removes any artificial latency for pieceIdx.
@@ -95,6 +113,7 @@ func (c *FaultConfig) SetPieceCorrupted(pieceIdx int, failCount int) {
 	defer c.mu.Unlock()
 	if failCount == 0 {
 		delete(c.corruptMap, pieceIdx)
+		c.updateHasRulesLocked()
 		return
 	}
 	r := &corruptRule{}
@@ -104,6 +123,7 @@ func (c *FaultConfig) SetPieceCorrupted(pieceIdx int, failCount int) {
 		r.remainingFails.Store(int32(failCount))
 	}
 	c.corruptMap[pieceIdx] = r
+	c.updateHasRulesLocked()
 }
 
 // HasCorruptRule reports whether any corruption rule is configured.
@@ -146,6 +166,7 @@ func (c *FaultConfig) SetPiecePrematureEOF(pieceIdx int, failCount int, cutoffBy
 	defer c.mu.Unlock()
 	if failCount == 0 {
 		delete(c.eofMap, pieceIdx)
+		c.updateHasRulesLocked()
 		return
 	}
 	r := &eofRule{cutoffBytes: cutoffBytes}
@@ -155,6 +176,7 @@ func (c *FaultConfig) SetPiecePrematureEOF(pieceIdx int, failCount int, cutoffBy
 		r.remainingFails.Store(int32(failCount))
 	}
 	c.eofMap[pieceIdx] = r
+	c.updateHasRulesLocked()
 }
 
 // PeekPieceEOF inspects EOF rule for pieceIdx without decrementing fail count.
@@ -205,6 +227,7 @@ func (c *FaultConfig) SetPieceStall(pieceIdx int, stall bool) {
 	} else {
 		c.stallMap[pieceIdx] = true
 	}
+	c.updateHasRulesLocked()
 }
 
 // IsPieceStalled reports whether requests for pieceIdx should stall.
@@ -222,6 +245,7 @@ func (c *FaultConfig) SetPieceDrop(pieceIdx int) {
 		c.dropMap = make(map[int]bool)
 	}
 	c.dropMap[pieceIdx] = true
+	c.updateHasRulesLocked()
 }
 
 // IsPieceDrop reports whether pieceIdx should drop the connection.
@@ -241,6 +265,7 @@ func (c *FaultConfig) ClearPieceDrop(pieceIdx int) {
 	if c.dropMap != nil {
 		delete(c.dropMap, pieceIdx)
 	}
+	c.updateHasRulesLocked()
 }
 
 // ClearRules removes all injected fault rules.
@@ -257,6 +282,7 @@ func (c *FaultConfig) ClearRules() {
 		close(ch)
 		delete(c.pauseMap, idx)
 	}
+	c.updateHasRulesLocked()
 }
 
 // SetFaultHook registers a callback invoked when a fault is triggered.
@@ -264,6 +290,7 @@ func (c *FaultConfig) SetFaultHook(fn func(faultType string, pieceIdx int)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.onFaultInjected = fn
+	c.updateHasRulesLocked()
 }
 
 func (c *FaultConfig) fireFault(faultType string, pieceIdx int) {
@@ -280,6 +307,7 @@ func (c *FaultConfig) SetPieceHook(fn func(pieceIdx int, begin uint32, length in
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.onPieceServed = fn
+	c.updateHasRulesLocked()
 }
 
 func (c *FaultConfig) firePiece(pieceIdx int, begin uint32, length int) {
@@ -292,15 +320,15 @@ func (c *FaultConfig) firePiece(pieceIdx int, begin uint32, length int) {
 }
 
 func (c *FaultConfig) recordRequest(pieceIdx int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.reqMu.Lock()
+	defer c.reqMu.Unlock()
 	c.pieceRequestCounts[pieceIdx]++
 }
 
 // PieceRequestCount returns the total number of REQUEST messages received for pieceIdx.
 func (c *FaultConfig) PieceRequestCount(pieceIdx int) int64 {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.reqMu.RLock()
+	defer c.reqMu.RUnlock()
 	return c.pieceRequestCounts[pieceIdx]
 }
 
@@ -421,6 +449,9 @@ func (c *faultyConn) inspectIncoming(b []byte) {
 }
 
 func (c *faultyConn) Write(b []byte) (int, error) {
+	if !c.cfg.hasRules.Load() {
+		return c.Conn.Write(b)
+	}
 	c.writeMu.Lock()
 	locked := true
 	defer func() {

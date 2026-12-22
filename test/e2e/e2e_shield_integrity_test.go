@@ -13,7 +13,9 @@ import (
 )
 
 func TestE2E_Shield_SoleDirtierBanAndCacheRecovery(t *testing.T) {
+	t.Parallel()
 	t.Run("StrictMode", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			media := e2e.NewMedia("corrupted_sole_dirtier", 64*1024*1024, 2*1024*1024)
 			falseVal := false
@@ -76,6 +78,7 @@ func TestE2E_Shield_SoleDirtierBanAndCacheRecovery(t *testing.T) {
 	})
 
 	t.Run("FastModeInvalidation", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			media := e2e.NewMedia("sha1_corruption_recov", 64*1024*1024, 2*1024*1024)
 			trueVal := true
@@ -142,6 +145,7 @@ func TestE2E_Shield_SoleDirtierBanAndCacheRecovery(t *testing.T) {
 }
 
 func TestE2E_Shield_LargePieceMultiDirtierPoisonerBan(t *testing.T) {
+	t.Parallel()
 	const pieceLen = 8 * 1024 * 1024
 	const fileSize = 48 * 1024 * 1024 // 6 pieces of 8 MB (512 chunks each)
 	const poisonerIP = "10.10.4.10"
@@ -192,19 +196,20 @@ func TestE2E_Shield_LargePieceMultiDirtierPoisonerBan(t *testing.T) {
 			// Wait until the poisoner is banned AND persisted to SQLite peer_bans.
 			for i := 0; i < 300; i++ {
 				snap := env.Snapshot(media.Hash)
-				if snap.BannedCount >= 1 && slices.Contains(snap.PersistedBans, poisonerIP) {
+				if snap.BannedCount >= 1 && slices.Contains(env.PersistedBans(), poisonerIP) {
 					break
 				}
 				time.Sleep(100 * time.Millisecond)
 			}
 
 			snap := env.Snapshot(media.Hash)
+			persisted := env.PersistedBans()
 			if snap.BannedCount != 1 {
 				t.Fatalf("expected exactly 1 banned peer (poisoner only), got BannedCount=%d (ActivePeers=%d)",
 					snap.BannedCount, snap.ActivePeers)
 			}
-			if !slices.Contains(snap.PersistedBans, poisonerIP) {
-				t.Fatalf("expected poisoner %s in SQLite peer_bans, got %v", poisonerIP, snap.PersistedBans)
+			if !slices.Contains(persisted, poisonerIP) {
+				t.Fatalf("expected poisoner %s in SQLite peer_bans, got %v", poisonerIP, persisted)
 			}
 			if snap.ActivePeers < 3 {
 				t.Fatalf("expected all 3 honest peers to remain active, got ActivePeers=%d", snap.ActivePeers)
@@ -224,7 +229,7 @@ func TestE2E_Shield_LargePieceMultiDirtierPoisonerBan(t *testing.T) {
 	t.Run("Run2_PersistedBanBlocksPoisonerAcrossRestart", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			trueVal := true
-			// NewEnv calls torrent.ResetBans() before Start(); the ban must be restored solely from SQLite.
+			// NewEnv creates a fresh torrent.Client with empty in-memory bans; the ban must be restored solely from SQLite.
 			env2 := e2e.NewEnv(t, e2e.Config{
 				TotalMemoryMB:  256,
 				ResponsiveMode: &trueVal,
@@ -235,9 +240,10 @@ func TestE2E_Shield_LargePieceMultiDirtierPoisonerBan(t *testing.T) {
 			defer env2.Close()
 
 			initSnap := env2.Snapshot(media.Hash)
-			if initSnap.BannedCount != 1 || !slices.Contains(initSnap.PersistedBans, poisonerIP) {
+			initPersisted := env2.PersistedBans()
+			if initSnap.BannedCount != 1 || !slices.Contains(initPersisted, poisonerIP) {
 				t.Fatalf("expected persisted ban for %s loaded on startup, got BannedCount=%d PersistedBans=%v",
-					poisonerIP, initSnap.BannedCount, initSnap.PersistedBans)
+					poisonerIP, initSnap.BannedCount, initPersisted)
 			}
 
 			for i := 1; i <= 3; i++ {
@@ -285,6 +291,7 @@ func TestE2E_Shield_LargePieceMultiDirtierPoisonerBan(t *testing.T) {
 }
 
 func TestE2E_Shield_HoldsUnderPauseAndBackpressure(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const pieceLen = 8 * 1024 * 1024
 		const fileSize = 192 * 1024 * 1024 // 24 pieces of 8 MB
@@ -386,6 +393,7 @@ func TestE2E_Shield_HoldsUnderPauseAndBackpressure(t *testing.T) {
 }
 
 func TestE2E_Shield_StrictModeIntegrityAndBoundedLead(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const pieceLen = 8 * 1024 * 1024
 		const fileSize = 160 * 1024 * 1024 // 20 pieces of 8 MB
@@ -528,6 +536,7 @@ func TestE2E_Shield_StrictModeIntegrityAndBoundedLead(t *testing.T) {
 }
 
 func TestE2E_Shield_PerTorrentIsolation(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const pieceLen = 4 * 1024 * 1024
 		const fileSize = 48 * 1024 * 1024

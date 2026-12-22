@@ -122,6 +122,7 @@ type Torrent struct {
 	hedgeWindowStart       atomic.Int64
 	hedgeWindowCount       atomic.Int64
 	hedgeTriggerCount      atomic.Int64
+	requestsStolenCount    atomic.Int64
 
 	// Per-torrent download rate limiter, always non-nil (rate.Inf = unlimited).
 	// Layered independently on top of ClientConfig.DownloadRateLimiter.
@@ -2954,11 +2955,11 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed bool, hashIoErr error) {
 					c.providedBadData()
 					if ip := c.remoteIp(); ip != nil {
 						ipStr := ip.String()
-						if _, alreadyBanned := bannedIPs.LoadOrStore(ipStr, struct{}{}); !alreadyBanned {
+						if _, alreadyBanned := t.cl.bannedIPs.LoadOrStore(ipStr, struct{}{}); !alreadyBanned {
 							t.logger.Levelf(log.Warning,
 								"[AdaptiveShield] evicting peer %v: sole dirtier of piece %v — ban applied",
 								ipStr, piece)
-							notifyBan(ipStr)
+							t.cl.notifyBan(ipStr)
 						}
 					}
 				}
@@ -3147,11 +3148,11 @@ func (t *Torrent) finishHash(index pieceIndex) {
 			for peer := range failedPeers {
 				t.cl.banPeerIP(peer.AsSlice())
 				ipStr := peer.Unmap().String()
-				if _, alreadyBanned := bannedIPs.LoadOrStore(ipStr, struct{}{}); !alreadyBanned {
+				if _, alreadyBanned := t.cl.bannedIPs.LoadOrStore(ipStr, struct{}{}); !alreadyBanned {
 					t.logger.Levelf(log.Warning,
 						"[AdaptiveShield] smart banned peer %v for piece %v — ban applied",
 						ipStr, index)
-					notifyBan(ipStr)
+					t.cl.notifyBan(ipStr)
 				}
 			}
 			t.dropBannedPeers()

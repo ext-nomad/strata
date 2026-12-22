@@ -112,7 +112,7 @@ func (e *Engine) openStreamReader(ctx context.Context, hash string, fileID int, 
 	reader, err := t.openBoundedFileReader(ctx, fileID, offset, end-begin, &beginAtomic, &endAtomic)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			logger.Printf("[Swarm] FetchAhead stream error (hash=%s fileID=%d off=%d): %v", hash, fileID, offset, err)
+			e.log().Printf("[Swarm] FetchAhead stream error (hash=%s fileID=%d off=%d): %v", hash, fileID, offset, err)
 		}
 		return nil, fmt.Errorf("%w: %v", ErrEngineStream, err)
 	}
@@ -263,7 +263,7 @@ func (e *Engine) fetchAheadFromReader(ctx context.Context, cancel context.Cancel
 				if lc, ok := reader.(lingerController); ok {
 					lc.disableLinger()
 				}
-				logger.Printf("[Swarm] FetchAhead fill panicked at off=%d: %v", offset, r)
+				e.log().Printf("[Swarm] FetchAhead fill panicked at off=%d: %v", offset, r)
 				if !finished && onFill != nil {
 					onFill(0, true, false, fmt.Errorf("fill panic: %v", r))
 				}
@@ -308,7 +308,7 @@ func (e *Engine) fetchAheadFromReader(ctx context.Context, cancel context.Cancel
 			if !ctxCanceled && (errors.Is(headErr, io.ErrUnexpectedEOF) || (errors.Is(headErr, io.EOF) && n > 0)) {
 				err = nil
 			} else if !ctxCanceled && !isEOF {
-				logger.Printf("[Swarm] FetchAhead stream error (hash=%s fileID=%d off=%d): %v", hash, fileID, offset, err)
+				e.log().Printf("[Swarm] FetchAhead stream error (hash=%s fileID=%d off=%d): %v", hash, fileID, offset, err)
 				if n > 0 {
 					err = nil
 				} else {
@@ -377,7 +377,7 @@ func (e *Engine) fetchAheadFromReader(ctx context.Context, cancel context.Cancel
 				}
 
 				if !isEOF && !errors.Is(stepErr, context.Canceled) && !errors.Is(stepErr, context.DeadlineExceeded) {
-					logger.Printf("[Swarm] FetchAhead stream error (hash=%s fileID=%d off=%d): %v", hash, fileID, offset, stepErr)
+					e.log().Printf("[Swarm] FetchAhead stream error (hash=%s fileID=%d off=%d): %v", hash, fileID, offset, stepErr)
 					stepErr = fmt.Errorf("%w: %v", ErrEngineStream, stepErr)
 				}
 				if errors.Is(stepErr, io.ErrUnexpectedEOF) || errors.Is(stepErr, io.EOF) {
@@ -458,7 +458,7 @@ func (e *Engine) fetchBlockFromContext(parentCtx context.Context, t *Torrent, ha
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return 0, err
 				}
-				logger.Printf("[Swarm] FetchBlock stream error (hash=%s fileID=%d off=%d): %v", hash, fileID, offset, err)
+				e.log().Printf("[Swarm] FetchBlock stream error (hash=%s fileID=%d off=%d): %v", hash, fileID, offset, err)
 				return 0, fmt.Errorf("%w: %v", ErrEngineStream, err)
 			}
 
@@ -494,7 +494,7 @@ func (e *Engine) fetchBlockFromContext(parentCtx context.Context, t *Torrent, ha
 					if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
 						return 0, readErr
 					}
-					logger.Printf("[Swarm] FetchBlock stream error (hash=%s fileID=%d off=%d): %v", hash, fileID, offset, readErr)
+					e.log().Printf("[Swarm] FetchBlock stream error (hash=%s fileID=%d off=%d): %v", hash, fileID, offset, readErr)
 					return 0, fmt.Errorf("%w: %v", ErrEngineStream, readErr)
 				}
 				if n < len(p) && (fileSize <= 0 || offset+int64(n) < fileSize) && e != nil {

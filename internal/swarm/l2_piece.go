@@ -8,6 +8,8 @@ import (
 
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/storage"
+
+	"strata/pkg/logging"
 )
 
 const (
@@ -37,6 +39,14 @@ type adaptiveShield struct {
 
 	closeCh <-chan struct{}
 	wg      *sync.WaitGroup
+	logger  *logging.Logger
+}
+
+func (s *adaptiveShield) log() *logging.Logger {
+	if s != nil && s.logger != nil {
+		return s.logger
+	}
+	return logger
 }
 
 func newAdaptiveShield(closeCh <-chan struct{}, wg *sync.WaitGroup, responsive, adaptive bool) *adaptiveShield {
@@ -161,7 +171,7 @@ func (s *adaptiveShield) OnCorruption(pieceID int) bool {
 		if s.hash != "" {
 			hashTag = " hash=" + s.hash
 		}
-		logger.Printf("[AdaptiveShield]%s Corruption detected for piece %d - Force STRICT mode (Shield: ACTIVE, cycle %d, need %ds clean + %d verified pieces)", hashTag, pieceID, cycle, cleanNeeded, minCleanVerifiedPieces)
+		s.log().Printf("[AdaptiveShield]%s Corruption detected for piece %d - Force STRICT mode (Shield: ACTIVE, cycle %d, need %ds clean + %d verified pieces)", hashTag, pieceID, cycle, cleanNeeded, minCleanVerifiedPieces)
 		s.verifiedSinceCorruption = 0
 		s.shieldActive.Store(true)
 		notifyStrict = true
@@ -244,7 +254,7 @@ func (s *adaptiveShield) runWatchdog(interval time.Duration) {
 					if hash != "" {
 						hashTag = " hash=" + hash
 					}
-					logger.Printf("[AdaptiveShield]%s Clean streak detected (%fs) - Restoring FAST mode (Shield: OFF)", hashTag, cleanNeeded.Seconds())
+					s.log().Printf("[AdaptiveShield]%s Clean streak detected (%fs) - Restoring FAST mode (Shield: OFF)", hashTag, cleanNeeded.Seconds())
 					s.notifyModeChange(s.IsResponsive())
 					s.notifyEvent("restore", 0, restoredAt)
 				}

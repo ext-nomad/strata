@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"bytes"
 	"crypto/sha1"
 	"fmt"
 	"strings"
@@ -49,9 +50,37 @@ type cachedMeta struct {
 	hashHex   string
 }
 
+const mediaPatternBlock = 16 * 1024
+
+var mediaPatterns [256][mediaPatternBlock + 256]byte
+
+func init() {
+	for px := 0; px < 256; px++ {
+		pieceXor := byte(px)
+		buf := &mediaPatterns[px]
+		for i := 0; i < 256; i++ {
+			buf[i] = ((byte(i*31) ^ pieceXor) & 0xFF) | 0x01
+		}
+		for n := 256; n < len(buf); n *= 2 {
+			copy(buf[n:], buf[:n])
+		}
+	}
+}
+
+type singlePieceHashKey struct {
+	pieceLen int64
+	pieceXor byte
+}
+
+type singlePieceHashEntry struct {
+	once sync.Once
+	sum  [sha1.Size]byte
+}
+
 var (
-	pieceHashesCache sync.Map
-	metaCache        sync.Map
+	pieceHashesCache     sync.Map
+	singlePieceHashCache sync.Map
+	metaCache            sync.Map
 )
 
 // Media represents a deterministic mathematical media file used in E2E testing.
@@ -203,11 +232,44 @@ func fillMultiFileRange(dest []byte, off, fileSize int64, fillFn func(dest []byt
 	return filled
 }
 
+func getOrBuildSinglePieceHash(pieceLen int64, pieceXor byte) [sha1.Size]byte {
+	key := singlePieceHashKey{pieceLen: pieceLen, pieceXor: pieceXor}
+	val, _ := singlePieceHashCache.LoadOrStore(key, &singlePieceHashEntry{})
+	entry := val.(*singlePieceHashEntry)
+	entry.once.Do(func() {
+		h := sha1.New()
+		pat := &mediaPatterns[pieceXor]
+		rem := pieceLen
+		for rem > 0 {
+			step := int64(mediaPatternBlock)
+			if rem < step {
+				step = rem
+			}
+			_, _ = h.Write(pat[:step])
+			rem -= step
+		}
+		copy(entry.sum[:], h.Sum(nil))
+	})
+	return entry.sum
+}
+
 func getOrBuildPieceHashes(fileSize, pieceLen int64, fillFn func(dest []byte, off int64) int) []byte {
 	key := pieceCacheKey{fileSize: fileSize, pieceLen: pieceLen}
 	val, _ := pieceHashesCache.LoadOrStore(key, &pieceHashesEntry{})
 	entry := val.(*pieceHashesEntry)
 	entry.once.Do(func() {
+		if fileSize > 0 && pieceLen > 0 && fileSize%pieceLen == 0 && pieceLen%256 == 0 {
+			filePieces := int(fileSize / pieceLen)
+			pieces := make([]byte, 2*filePieces*sha1.Size)
+			for idx := 0; idx < filePieces; idx++ {
+				sum := getOrBuildSinglePieceHash(pieceLen, byte(idx&0xFF))
+				copy(pieces[idx*sha1.Size:(idx+1)*sha1.Size], sum[:])
+			}
+			copy(pieces[filePieces*sha1.Size:], pieces[:filePieces*sha1.Size])
+			entry.pieces = pieces
+			return
+		}
+
 		totalTorrentSize := 2 * fileSize
 		numPieces := int((totalTorrentSize + pieceLen - 1) / pieceLen)
 		pieces := make([]byte, numPieces*sha1.Size)
@@ -389,12 +451,19 @@ func (m *Media) FillRange(dest []byte, off int64) int {
 			chunkLen = rem
 		}
 		pieceXor := byte(pieceIdx & 0xFF)
-		sub := dest[filled : filled+chunkLen]
-		for i := 0; i < len(sub); i++ {
-			sub[i] = ((byte((currOff+int64(i))*31) ^ pieceXor) & 0xFF) | 0x01
+		pat := &mediaPatterns[pieceXor]
+		pos := 0
+		for pos < chunkLen {
+			phase := int(currOff & 0xFF)
+			step := chunkLen - pos
+			if step > mediaPatternBlock {
+				step = mediaPatternBlock
+			}
+			copy(dest[filled+pos:filled+pos+step], pat[phase:phase+step])
+			pos += step
+			currOff += int64(step)
 		}
 		filled += chunkLen
-		currOff += int64(chunkLen)
 	}
 	return n
 }
@@ -404,14 +473,40 @@ func (m *Media) VerifyRange(data []byte, off int64) (badOff int64, ok bool) {
 	if off < 0 {
 		return off, false
 	}
-	for i, b := range data {
-		currOff := off + int64(i)
+	pieceLen := m.PieceLen
+	if pieceLen <= 0 {
+		pieceLen = DefaultPieceLen
+	}
+	currOff := off
+	pos := 0
+	for pos < len(data) {
 		if currOff >= m.FileSize {
 			return currOff, false
 		}
-		if b != m.ByteAt(currOff) {
-			return currOff, false
+		pieceIdx := currOff / pieceLen
+		pieceEnd := (pieceIdx + 1) * pieceLen
+		step := len(data) - pos
+		if step > mediaPatternBlock {
+			step = mediaPatternBlock
 		}
+		if remInPiece := pieceEnd - currOff; int64(step) > remInPiece {
+			step = int(remInPiece)
+		}
+		if remInFile := m.FileSize - currOff; int64(step) > remInFile {
+			step = int(remInFile)
+		}
+		phase := int(currOff & 0xFF)
+		pat := mediaPatterns[byte(pieceIdx&0xFF)][phase : phase+step]
+		sub := data[pos : pos+step]
+		if !bytes.Equal(sub, pat) {
+			for i, b := range sub {
+				if b != pat[i] {
+					return currOff + int64(i), false
+				}
+			}
+		}
+		pos += step
+		currOff += int64(step)
 	}
 	return -1, true
 }

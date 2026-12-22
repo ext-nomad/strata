@@ -5,54 +5,85 @@ import (
 	"sync/atomic"
 )
 
-// Explicit IP ban set, keyed by IP string.
+// clientPeerBans holds per-client explicit IP ban state.
 // Unlike badPeerIPs (netip.Addr), string keys avoid IPv4/IPv6 normalization mismatches.
 // Populated either immediately (certain attribution: sole dirtier of a piece) or once a peer
 // accumulates >= badPeerThreshold corrupt pieces (uncertain attribution: multi-dirtier) -
 // badPeerThreshold is defined at its call site in torrent.go, not here.
-var bannedIPs sync.Map
+type clientPeerBans struct {
+	bannedIPs sync.Map
+	// onBan, when set, is invoked once per newly banned IP (used by the TorrentDB layer to
+	// persist bans). Set at startup before the client connects; called from a goroutine.
+	onBan atomic.Pointer[func(string)]
+}
 
-// onBan, when set, is invoked once per newly banned IP (used by the TorrentDB layer to
-// persist bans). Set at startup before the client connects; called from a goroutine.
-var onBan atomic.Pointer[func(string)]
+// clientBlocklistStats holds per-client IP blocklist rejection statistics.
+type clientBlocklistStats struct {
+	ipBlocklistRejections atomic.Uint64
+	ipBlocklistIPs        sync.Map
+	ipBlocklistDistinct   atomic.Uint64
+	ipBlocklistByRange    sync.Map
+}
 
-// SetOnBan registers the new-ban callback. Call before the client starts.
-func SetOnBan(f func(ip string)) {
+// SetOnBan registers the new-ban callback for this client. Call before the client connects.
+func (cl *Client) SetOnBan(f func(ip string)) {
+	if cl == nil {
+		return
+	}
 	if f == nil {
-		onBan.Store(nil)
+		cl.onBan.Store(nil)
 	} else {
-		onBan.Store(&f)
+		cl.onBan.Store(&f)
 	}
 }
 
-func notifyBan(ip string) {
-	if fp := onBan.Load(); fp != nil && *fp != nil {
+func (cl *Client) notifyBan(ip string) {
+	if cl == nil {
+		return
+	}
+	if fp := cl.onBan.Load(); fp != nil && *fp != nil {
 		go (*fp)(ip)
 	}
 }
 
-// LoadBans seeds the ban set from persisted state without firing the callback.
-func LoadBans(ips []string) {
+func (cl *Client) isExplicitlyBanned(ip string) bool {
+	if cl == nil {
+		return false
+	}
+	_, ok := cl.bannedIPs.Load(ip)
+	return ok
+}
+
+// LoadBans seeds the client's ban set from persisted state without firing the callback.
+func (cl *Client) LoadBans(ips []string) {
+	if cl == nil {
+		return
+	}
 	for _, ip := range ips {
-		bannedIPs.Store(ip, struct{}{})
+		cl.bannedIPs.Store(ip, struct{}{})
 	}
 }
 
-// BannedCount returns the number of banned IPs (persisted + current session).
-func BannedCount() int {
+// BannedCount returns the number of banned IPs on this client (persisted + current session).
+func (cl *Client) BannedCount() int {
+	if cl == nil {
+		return 0
+	}
 	n := 0
-	bannedIPs.Range(func(_, _ any) bool {
+	cl.bannedIPs.Range(func(_, _ any) bool {
 		n++
 		return true
 	})
 	return n
 }
 
-// ResetBans clears all banned IPs.
-// Used by E2E test harnesses to guarantee isolation between subtests.
-func ResetBans() {
-	bannedIPs.Range(func(k, _ any) bool {
-		bannedIPs.Delete(k)
+// ResetBans clears all banned IPs on this client.
+func (cl *Client) ResetBans() {
+	if cl == nil {
+		return
+	}
+	cl.bannedIPs.Range(func(k, _ any) bool {
+		cl.bannedIPs.Delete(k)
 		return true
 	})
 }

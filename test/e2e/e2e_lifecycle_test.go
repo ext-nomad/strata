@@ -13,6 +13,7 @@ import (
 )
 
 func TestE2E_Lifecycle_SmokeFullChainAndWebhook(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		// 1. Initialize environment with 1 seeder (32 MB media, PieceLen = 512 KiB)
 		media := e2e.NewMedia("smoke", 32*1024*1024, 512*1024)
@@ -57,6 +58,7 @@ func TestE2E_Lifecycle_SmokeFullChainAndWebhook(t *testing.T) {
 }
 
 func TestE2E_Lifecycle_FullRunEvictionAndWarmRestart(t *testing.T) {
+	t.Parallel()
 	warmupDir := t.TempDir()
 	media := e2e.NewMedia("evict_restart", 192*1024*1024, 2*1024*1024)
 
@@ -175,6 +177,7 @@ func TestE2E_Lifecycle_FullRunEvictionAndWarmRestart(t *testing.T) {
 }
 
 func TestE2E_Lifecycle_LateReopenDuringGrace(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		media := e2e.NewMedia("late_reopen", 64*1024*1024, 1024*1024)
 		env := e2e.NewEnv(t, e2e.Config{TotalMemoryMB: 256})
@@ -229,6 +232,7 @@ func TestE2E_Lifecycle_LateReopenDuringGrace(t *testing.T) {
 }
 
 func TestE2E_Lifecycle_SlowMetadataWakeAndEarlyWebhook(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		media := e2e.NewMedia("slow_wake_early_wh", 64*1024*1024, 1024*1024)
 		env := e2e.NewEnv(t, e2e.Config{
@@ -284,6 +288,7 @@ func TestE2E_Lifecycle_SlowMetadataWakeAndEarlyWebhook(t *testing.T) {
 }
 
 func TestE2E_Lifecycle_SharedPathMixedPumpAndLazyHandle(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		media := e2e.NewMedia("shared_path_mixed", 64*1024*1024, 1024*1024)
 		env := e2e.NewEnv(t, e2e.Config{
@@ -337,6 +342,7 @@ func TestE2E_Lifecycle_SharedPathMixedPumpAndLazyHandle(t *testing.T) {
 }
 
 func TestE2E_Lifecycle_JellyfinEmbyWebhooks(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		media := e2e.NewMedia("jellyfin_test", 64*1024*1024, 1024*1024)
 		env := e2e.NewEnv(t, e2e.Config{TotalMemoryMB: 256})
@@ -389,6 +395,7 @@ func TestE2E_Lifecycle_JellyfinEmbyWebhooks(t *testing.T) {
 }
 
 func TestE2E_Lifecycle_StoppedMovieSkipsGraceWhenOtherActive(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		env := e2e.NewEnv(t, e2e.Config{
 			TotalMemoryMB: 256,
@@ -500,6 +507,7 @@ func TestE2E_Lifecycle_StoppedMovieSkipsGraceWhenOtherActive(t *testing.T) {
 }
 
 func TestE2E_Lifecycle_EOFPlaybackPreservesGraceAndSilencesWatchdog(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const (
 			fileSize = int64(64 * 1024 * 1024)

@@ -15,6 +15,7 @@ import (
 // TestE2E_USMA_L2LargePiecesBudgetAndEviction verifies L2 cache behavior on large 8 MB pieces
 // when reading beyond L2 capacity (ensuring budget enforcement and eviction below the 80% throttle threshold).
 func TestE2E_USMA_L2LargePiecesBudgetAndEviction(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		media := e2e.NewMedia("diag_l2_large", 320*1024*1024, 8*1024*1024)
 		env := e2e.NewEnv(t, e2e.Config{
@@ -84,6 +85,7 @@ func TestE2E_USMA_L2LargePiecesBudgetAndEviction(t *testing.T) {
 
 // TestE2E_USMA_MultiTorrentL2GlobalBudgetCap verifies global L2 budget enforcement across multiple active torrents.
 func TestE2E_USMA_MultiTorrentL2GlobalBudgetCap(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		env := e2e.NewEnv(t, e2e.Config{
 			TotalMemoryMB: 256,
@@ -209,6 +211,7 @@ func TestE2E_USMA_MultiTorrentL2GlobalBudgetCap(t *testing.T) {
 // TestE2E_USMA_ConcurrentSlowSwarmReadaheadNoSelfCancel verifies that parallel out-of-order
 // FUSE readaheads on a slow swarm do not self-cancel each other while waiting for head.
 func TestE2E_USMA_ConcurrentSlowSwarmReadaheadNoSelfCancel(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		media := e2e.NewMedia("slow_swarm_concurrent", 128*1024*1024, 8*1024*1024)
 		env := e2e.NewEnv(t, e2e.Config{
@@ -273,9 +276,11 @@ func TestE2E_USMA_ConcurrentSlowSwarmReadaheadNoSelfCancel(t *testing.T) {
 }
 
 func TestE2E_USMA_ColdStartLargePiece(t *testing.T) {
+	t.Parallel()
 	// ParallelProbeNoWebhook verifies that a cold start without webhook (TierProbe)
 	// on a large-piece torrent (16 MB pieces) opens >= 2 pieces in parallel and deduplicates parallel FUSE reads.
 	t.Run("ParallelProbeNoWebhook", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			media := e2e.NewMedia("cold_large_probe", 128*1024*1024, 16*1024*1024)
 			env := e2e.NewEnv(t, e2e.Config{
@@ -341,6 +346,7 @@ func TestE2E_USMA_ColdStartLargePiece(t *testing.T) {
 	// (still holding its L2 StreamReader in 2m grace) to Movie B (16 MB pieces, cold start without webhook),
 	// Movie B still activates >= 2 pieces while global L2 budget remains respected.
 	t.Run("MovieSwitchDuringGrace", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			mediaA := e2e.NewMedia("switch_movie_a", 128*1024*1024, 8*1024*1024)
 			mediaB := e2e.NewMedia("switch_movie_b", 128*1024*1024, 16*1024*1024)
@@ -398,6 +404,7 @@ func TestE2E_USMA_ColdStartLargePiece(t *testing.T) {
 }
 
 func TestE2E_USMA_PauseAtLeadLimitAndLinearResumeNoBackwardReanchor(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const (
 			fileSize  = int64(224 * 1024 * 1024)

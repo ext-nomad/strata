@@ -17,6 +17,7 @@ import (
 // (rewind guard and pump lead produce 0 swarm requests) and behavior in the gray zones
 // (seek back past rewind but < FuseBudget, and seek fwd beyond PumpOffset but < FuseBudget).
 func TestE2E_Seek_InstantL1AndGrayZone(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		media := e2e.NewMedia("diag_seek", 256*1024*1024, 2*1024*1024)
 		env := e2e.NewEnv(t, e2e.Config{
@@ -164,6 +165,7 @@ func TestE2E_Seek_InstantL1AndGrayZone(t *testing.T) {
 // cancels orphaned background fetchAheadFromReader goroutines before they download tail pieces
 // of abandoned 16 MB readahead windows and burn L2 budget.
 func TestE2E_Seek_RapidSeriesCancelsOrphanedFetchAhead(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		media := e2e.NewMedia("rapid_seek_orphan", 256*1024*1024, 4*1024*1024)
 		env := e2e.NewEnv(t, e2e.Config{
@@ -224,6 +226,7 @@ func TestE2E_Seek_RapidSeriesCancelsOrphanedFetchAhead(t *testing.T) {
 // where two concurrent TierConfirmed handles on the same file (e.g. transcoder + SubtitleEncoder)
 // separated by more than ReadAheadBudget cause deterministic forward/backward re-anchor ping-pong.
 func TestE2E_Seek_TwoReadersNoReanchorPingPong(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		// FuseBudgetMB = 160 MB (TotalMemoryMB = 256).
 		// File = 384 MB -> TailProbeZone starts at 320 MB (384 - 64 MB).
@@ -351,7 +354,9 @@ func TestE2E_Seek_TwoReadersNoReanchorPingPong(t *testing.T) {
 // reads a cached head prefix (0..16 MB from SSD WarmStore or L1 RAM) and still triggers
 // InterruptAndSeek / stranded-ahead re-anchor of a pump parked far ahead in the file.
 func TestE2E_Seek_CacheHitProbeNoReanchor(t *testing.T) {
+	t.Parallel()
 	t.Run("WarmStoreHit", func(t *testing.T) {
+		t.Parallel()
 		warmupDir := t.TempDir()
 		media := e2e.NewMedia("incident_warm_probe", 384*1024*1024, 2*1024*1024)
 
@@ -473,6 +478,7 @@ func TestE2E_Seek_CacheHitProbeNoReanchor(t *testing.T) {
 	})
 
 	t.Run("RAMHit", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			media := e2e.NewMedia("incident_ram_probe", 384*1024*1024, 2*1024*1024)
 			env := e2e.NewEnv(t, e2e.Config{
@@ -557,7 +563,9 @@ func TestE2E_Seek_CacheHitProbeNoReanchor(t *testing.T) {
 // remain stateless without moving the pump, whereas confirmed sequential reads in the tail zone
 // or sequential entry across the tail boundary move the pump and populate L1 cache.
 func TestE2E_Seek_TailPlaybackConfirmed(t *testing.T) {
+	t.Parallel()
 	t.Run("IsolatedProbeStateless_ConfirmedSeekMovesPump", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			media := e2e.NewMedia("seek_tail_confirmed", 256*1024*1024, 2*1024*1024)
 			env := e2e.NewEnv(t, e2e.Config{
@@ -635,6 +643,7 @@ func TestE2E_Seek_TailPlaybackConfirmed(t *testing.T) {
 	})
 
 	t.Run("SequentialEntryIntoTailZone", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			media := e2e.NewMedia("seek_tail_seq_entry", 256*1024*1024, 2*1024*1024)
 			env := e2e.NewEnv(t, e2e.Config{
@@ -692,6 +701,7 @@ func TestE2E_Seek_TailPlaybackConfirmed(t *testing.T) {
 }
 
 func TestE2E_Seek_ColdStartExtendedTailProbeAndTTFFColdFlag(t *testing.T) {
+	t.Parallel()
 	warmupDir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
 		// For 384 MiB: steady Zone is 32 MiB ([352 MiB, 384 MiB)),

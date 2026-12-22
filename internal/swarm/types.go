@@ -10,6 +10,7 @@ import (
 	"github.com/anacrolix/torrent/metainfo"
 
 	"strata/internal/config"
+	"strata/pkg/logging"
 )
 
 // Sentinel errors for swarm operations.
@@ -88,6 +89,7 @@ type EngineOptions struct {
 	OnPieceCorruption func(hash string, pieceIndex int, pieceLen int64)
 	OnReachability    func(hash string, resolved bool)
 	OnRemoveTorrent   func(hash string)
+	Logger            *logging.Logger
 }
 
 // TorrentStat describes the lifecycle state of a torrent.

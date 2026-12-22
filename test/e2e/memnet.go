@@ -25,6 +25,8 @@ type memPipe struct {
 	r             int
 	w             int
 	count         int
+	readWaiters   int
+	writeWaiters  int
 	writeClosed   bool
 	readClosed    bool
 	readDeadline  time.Time
@@ -66,13 +68,17 @@ func (p *memPipe) read(b []byte) (int, error) {
 			}
 			p.r = (p.r + n) % len(p.buf)
 			p.count -= n
-			p.cond.Broadcast()
+			if p.writeWaiters > 0 {
+				p.cond.Broadcast()
+			}
 			return n, nil
 		}
 		if p.writeClosed {
 			return 0, io.EOF
 		}
+		p.readWaiters++
 		p.cond.Wait()
+		p.readWaiters--
 	}
 }
 
@@ -104,10 +110,14 @@ func (p *memPipe) write(b []byte) (int, error) {
 				p.count += chunk
 				total += chunk
 				b = b[chunk:]
-				p.cond.Broadcast()
+				if p.readWaiters > 0 {
+					p.cond.Broadcast()
+				}
 				break
 			}
+			p.writeWaiters++
 			p.cond.Wait()
+			p.writeWaiters--
 		}
 	}
 	return total, nil

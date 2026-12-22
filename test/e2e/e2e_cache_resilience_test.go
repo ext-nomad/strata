@@ -14,7 +14,9 @@ import (
 )
 
 func TestE2E_Cache_TailProofGate(t *testing.T) {
+	t.Parallel()
 	t.Run("UnverifiedBlocked", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			trueVal := true
 			env := e2e.NewEnv(t, e2e.Config{
@@ -56,6 +58,7 @@ func TestE2E_Cache_TailProofGate(t *testing.T) {
 	})
 
 	t.Run("VerifiedIdempotent", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			falseVal := false
 			env := e2e.NewEnv(t, e2e.Config{
@@ -130,6 +133,7 @@ func TestE2E_Cache_TailProofGate(t *testing.T) {
 	})
 
 	t.Run("StaleOverwritten", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			warmupDir := t.TempDir()
 			media := e2e.NewMedia("stale_tail_overwrite", 64*1024*1024, 2*1024*1024)
@@ -199,6 +203,7 @@ func TestE2E_Cache_TailProofGate(t *testing.T) {
 }
 
 func TestE2E_Cache_PrematureEOFResilience(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		media := e2e.NewMedia("premature_eof_resil", 64*1024*1024, 2*1024*1024)
 		env := e2e.NewEnv(t, e2e.Config{TotalMemoryMB: 256})
@@ -231,6 +236,7 @@ func TestE2E_Cache_PrematureEOFResilience(t *testing.T) {
 }
 
 func TestE2E_Cache_AbandonedPartialPieceRecovery(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		media := e2e.NewMedia("abandoned_partial_piece", 128*1024*1024, 2*1024*1024)
 		trueVal := true
@@ -294,6 +300,7 @@ func TestE2E_Cache_AbandonedPartialPieceRecovery(t *testing.T) {
 }
 
 func TestE2E_Cache_WarmStoreHeadToRAMSeamNoBackwardReanchor(t *testing.T) {
+	t.Parallel()
 	warmupDir := t.TempDir()
 	media := e2e.NewMedia("warm_head_ram_seam", 192*1024*1024, 2*1024*1024)
 

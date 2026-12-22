@@ -145,10 +145,13 @@ func (a *runtimeMetricsAdapter) RuntimeSnapshot(includeHitRate bool) collector.R
 	var swarmCapBytes, swarmFilledBytes int64
 	var swarmPieces int
 	var bannedCount int
+	var blocklistRej, blocklistIPs int
 	var shieldEvents []collector.ShieldEvent
 	if a.swarm != nil {
 		swarmCapBytes, swarmFilledBytes, swarmPieces = a.swarm.CacheStats()
 		bannedCount = a.swarm.BannedCount()
+		blocklistRej = int(a.swarm.IPBlocklistRejections())
+		blocklistIPs = int(a.swarm.IPBlocklistDistinctIPs())
 		rawEvents := a.swarm.ShieldEvents(10 * time.Minute)
 		if len(rawEvents) > 0 {
 			shieldEvents = make([]collector.ShieldEvent, len(rawEvents))
@@ -189,8 +192,8 @@ func (a *runtimeMetricsAdapter) RuntimeSnapshot(includeHitRate bool) collector.R
 		PumpThrottleEngaged:     throttleEngaged,
 		PumpThrottlePct:         throttlePct,
 		BannedPeers:             bannedCount,
-		IPBlocklistRejections:   int(torrent.IPBlocklistRejections()),
-		IPBlocklistIPs:          int(torrent.IPBlocklistDistinctIPs()),
+		IPBlocklistRejections:   blocklistRej,
+		IPBlocklistIPs:          blocklistIPs,
 		CacheHitRatePct:         hitRatePtr,
 		PerHash:                 perHash,
 		ShieldEvents:            shieldEvents,
@@ -384,8 +387,11 @@ func registerRoutes(s serverConfig) (*http.ServeMux, *collector.Collector) {
 		}
 
 		bannedCount := 0
+		var blocklistRej, blocklistIPs uint64
 		if s.swarm != nil {
 			bannedCount = s.swarm.BannedCount()
+			blocklistRej = s.swarm.IPBlocklistRejections()
+			blocklistIPs = s.swarm.IPBlocklistDistinctIPs()
 		}
 
 		payload := metricsPayload{
@@ -411,8 +417,8 @@ func registerRoutes(s serverConfig) (*http.ServeMux, *collector.Collector) {
 			ReadAheadActivePercent:     round2(raActivePercent),
 			ReadAheadStalePercent:      round2(raStalePercent),
 			BannedPeers:                bannedCount,
-			IPBlocklistRejections:      torrent.IPBlocklistRejections(),
-			IPBlocklistIPs:             torrent.IPBlocklistDistinctIPs(),
+			IPBlocklistRejections:      blocklistRej,
+			IPBlocklistIPs:             blocklistIPs,
 			FuseShortReads:             fuseShortCount,
 			FuseShortReadsRepaired:     fuseShortRepaired,
 			FuseShortReadsFailed:       fuseShortFailed,
@@ -443,12 +449,21 @@ func registerRoutes(s serverConfig) (*http.ServeMux, *collector.Collector) {
 	mux.HandleFunc("/metrics/blocklist", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		curCfg := currentCfg()
+		var distinctIPs, rejections uint64
+		topRanges := []torrent.BlockedRange{}
+		if s.swarm != nil {
+			distinctIPs = s.swarm.IPBlocklistDistinctIPs()
+			rejections = s.swarm.IPBlocklistRejections()
+			if r := s.swarm.IPBlocklistTopRanges(25); len(r) > 0 {
+				topRanges = r
+			}
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"enabled":      curCfg.Blocklist.Enabled,
 			"url":          curCfg.Blocklist.URL,
-			"distinct_ips": torrent.IPBlocklistDistinctIPs(),
-			"rejections":   torrent.IPBlocklistRejections(),
-			"top_ranges":   torrent.IPBlocklistTopRanges(25),
+			"distinct_ips": distinctIPs,
+			"rejections":   rejections,
+			"top_ranges":   topRanges,
 		})
 	})
 

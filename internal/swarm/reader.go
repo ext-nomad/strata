@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"strata/pkg/logging"
 )
 
 const readAtFillAttempts = 4
@@ -47,6 +49,13 @@ func (e *Engine) NewStreamReader(hash string, fileID int, totalSize int64) *Stre
 		fileSize: totalSize,
 		engine:   e,
 	}
+}
+
+func (r *StreamReader) log() *logging.Logger {
+	if r != nil && r.engine != nil {
+		return r.engine.log()
+	}
+	return logger
 }
 
 func (r *StreamReader) SetPieceLen(n int64) {
@@ -313,7 +322,7 @@ func (r *StreamReader) readAtOnce(p []byte, off int64) (int, error) {
 		if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, ErrInterrupted) || r.closed.Load() {
 			return n, err
 		}
-		logger.Printf("[StreamReader] Sequential read error: %v — reconnecting at offset %d", err, off)
+		r.log().Printf("[StreamReader] Sequential read error: %v — reconnecting at offset %d", err, off)
 	}
 
 	// 2. Smart Seek (< 2MB)
@@ -334,7 +343,7 @@ func (r *StreamReader) readAtOnce(p []byte, off int64) (int, error) {
 			if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, ErrInterrupted) || r.closed.Load() {
 				return n, err
 			}
-			logger.Printf("[StreamReader] Smart seek read error: %v — reconnecting at offset %d", err, off)
+			r.log().Printf("[StreamReader] Smart seek read error: %v — reconnecting at offset %d", err, off)
 		}
 	}
 
@@ -410,7 +419,7 @@ func (r *StreamReader) startStream(off int64) error {
 		cancel()
 		r.cancelFunc = nil
 		r.activeReader.Store(nil)
-		logger.Printf("[StreamReader] Stream open error (hash=%s fileID=%d off=%d): %v", r.hash, r.fileID, off, err)
+		r.log().Printf("[StreamReader] Stream open error (hash=%s fileID=%d off=%d): %v", r.hash, r.fileID, off, err)
 		return fmt.Errorf("%w: %v", ErrEngineStream, err)
 	}
 
@@ -448,7 +457,7 @@ func (r *StreamReader) classifyReadError(err error, off int64) error {
 	if errors.Is(err, ErrEngineStream) {
 		return err
 	}
-	logger.Printf("[StreamReader] Read stream error (hash=%s fileID=%d off=%d): %v", r.hash, r.fileID, off, err)
+	r.log().Printf("[StreamReader] Read stream error (hash=%s fileID=%d off=%d): %v", r.hash, r.fileID, off, err)
 	return fmt.Errorf("%w: %v", ErrEngineStream, err)
 }
 

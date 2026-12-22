@@ -306,6 +306,15 @@ func (l *Logger) Writer() *Writer {
 	return l.writer
 }
 
+// Child creates a logger for module that writes to the same explicit destination
+// as l, or to the default output when l is nil or uses the default output.
+func (l *Logger) Child(module string) *Logger {
+	if l != nil && l.writer != nil && l.writer.out != nil {
+		return New(module, l.writer.out)
+	}
+	return New(module)
+}
+
 // Debug logs at debug level if debug is enabled.
 func (l *Logger) Debug(v ...any) {
 	if !IsDebug() {
