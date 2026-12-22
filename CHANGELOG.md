@@ -2,6 +2,16 @@
 
 All notable changes to Strata are documented in this file.
 
+## [1.0.3] - 2026-12-22
+
+### Fixed
+
+- Stopped propagating `preserveOnce` into `evictFurthestOverBudget` so over-budget L1 eviction always trims non-playhead, rewind, and furthest forward chunks first instead of evicting closer forward chunks behind a newly inserted frontier chunk.
+
+### Changed
+
+- Added `Overview` and `Features` sections to `README.md`.
+
 ## [1.0.2] - 2026-12-22
 
 ### Added
