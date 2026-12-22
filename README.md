@@ -28,7 +28,7 @@ internal/stream  Manager (pathState), FileSession, Pump, flightTable, webhooks
 - A single `streaming_ram_budget_mb` setting splits RAM roughly 80/20 between the L1 playhead/rewind cache (`cache.RAM`) and a thin L2 piece assembly buffer (`128-256 MB`, floor `96 MB`). When `GOMEMLIMIT` is unset, Strata sets it from the same budget (`budget * 1.5 + 256 MB`, floor `640 MB`).
 - Optional SSD warmup (`warmup.use_disk`) caches the first 64 MB and last 16 MB of each file with a hash-verified tail-proof gate. When SSD warmup is off, L1 pins head and tail edges in memory.
 - Handle promotion (`TierProbe -> TierInferredWarm -> TierInferredSteady`), scanner guards against `ffmpeg`, and pause/backpressure inference work from POSIX read patterns without webhooks. Playback webhooks (`/playback/webhook`, `/plex/webhook`, `/jellyfin/webhook`) speed up confirmation and grace handling.
-- Vendored `anacrolix/torrent` patches add playout-deadline scheduling (preempting paused torrents on shared hashes), adaptive pipelining, request stealing, p95 tail-hedging with a circuit breaker, PEX churn, slow-outlier ejection with sole-source protection, poisoner parole (`AdaptiveShield`), interruptible per-torrent rate limiting, and hot-swappable IP blocklists.
+- Vendored `anacrolix/torrent` patches add playout-deadline scheduling (preempting paused torrents on shared hashes), adaptive pipelining, request stealing, p95 tail-hedging with a circuit breaker, PEX churn, slow-outlier ejection with sole-source protection, poisoner parole (`PieceParole`) and peer bans (`PeerBan`), interruptible per-torrent rate limiting, and hot-swappable IP blocklists.
 - State lives in SQLite via pure-Go `modernc.org/sqlite` (WAL mode) with zero CGO required for static Linux builds. Explicit HTTP/HTTPS/SOCKS proxy routing runs through `pkg/network.ProxyManager` with LAN/CIDR and `NO_PROXY` bypass. UPnP and BoltDB backends are removed from the vendored BitTorrent tree.
 - A built-in scheduler and syncer can populate libraries from TMDB, Prowlarr, Torrentio, Seerr, and watchlists, and a live Web UI runs on port `9080`.
 
@@ -132,7 +132,7 @@ Binary overrides (`internal/config`, `cmd/strata`, `pkg/network`, `internal/moni
 | Variable | Description | Default |
 | --- | --- | --- |
 | `CONFIG_PATH` | Path to `config.json` | `/config/config.json` if present, else `./config.json` |
-| `LOG_DIR` | Directory for log files | `<config_dir>/logs` (`/state/logs` in Docker) |
+| `LOG_DIR` | Directory for rotated log files (`strata.log`, `*-sync.log`) | `<config_dir>/logs` (`/state/logs` in Docker) |
 | `LOG_LEVEL` | Logging level (`DEBUG`, `INFO`, etc.) | `INFO` |
 | `CONCURRENCY` | Overrides `resilience.master_concurrency_limit` | `25` |
 | `STREAMING_RAM_BUDGET` | Overrides `cache.streaming_ram_budget_mb` (e.g. `512MB`, `1GB`, min `256MB`) | `512` MB (`384 MB` L1 / `128 MB` L2) |

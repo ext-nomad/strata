@@ -813,7 +813,7 @@ var (
 	reShieldTSLegacy  = regexp.MustCompile(`^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})`)
 	reShieldStrict    = regexp.MustCompile(`\[AdaptiveShield\].*Force STRICT mode`)
 	reShieldRestore   = regexp.MustCompile(`\[AdaptiveShield\].*Restoring FAST mode`)
-	reShieldCorr      = regexp.MustCompile(`\[PieceCorruption\]|\[AdaptiveShield\].*(?:evicting peer|smart banned peer|failed \d+ hashes)`)
+	reShieldCorr      = regexp.MustCompile(`\[PieceCorruption\]|\[PeerBan\].*(?:evicting peer|smart banned peer)|\[PieceParole\].*failed \d+ hashes`)
 )
 
 // parseShieldEvents reads the last portion of strata.log and extracts

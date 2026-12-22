@@ -34,6 +34,7 @@ type WatchlistEngine struct {
 	movieSectionID int
 	tvSectionID    int
 	logger         *log.Logger
+	logCloser      io.Closer
 	movieWorker    *MovieWorker
 	tvWorker       *TVWorker
 }
@@ -80,7 +81,7 @@ func NewWatchlistEngine(cfg WatchlistConfig) *WatchlistEngine {
 		cfg.TVWeights = cfg.QualityScoring.TVWeights()
 	}
 
-	logger := openSyncLogger(cfg.LogsDir, "watchlist-sync.log", "Watchlist")
+	logger, logCloser := openSyncLogger(cfg.LogsDir, "watchlist-sync.log", "Watchlist")
 
 	movieWorkerCfg := MovieWorkerConfig{
 		Services:       cfg.Services,
@@ -133,9 +134,18 @@ func NewWatchlistEngine(cfg WatchlistConfig) *WatchlistEngine {
 		movieSectionID: cfg.MovieSectionID,
 		tvSectionID:    cfg.TVSectionID,
 		logger:         logger,
+		logCloser:      logCloser,
 		movieWorker:    NewMovieWorker(movieWorkerCfg),
 		tvWorker:       NewTVWorker(tvWorkerCfg),
 	}
+}
+
+// Close closes the underlying rotating log file, if any.
+func (e *WatchlistEngine) Close() error {
+	if e == nil || e.logCloser == nil {
+		return nil
+	}
+	return e.logCloser.Close()
 }
 
 // Name returns the engine identifier.

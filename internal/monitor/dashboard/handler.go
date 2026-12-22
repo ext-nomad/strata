@@ -193,18 +193,11 @@ func (h *Handler) ShieldEvents(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) Logs(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
-	allowed := map[string]string{
-		"strata":         "strata.log",
-		"movies-sync":    "movies-sync.log",
-		"tv-sync":        "tv-sync.log",
-		"watchlist-sync": "watchlist-sync.log",
-	}
-
 	file := r.URL.Query().Get("file")
 	if file == "" {
 		file = "strata"
 	}
-	logName, ok := allowed[file]
+	logName, ok := allowedLogFiles[file]
 	if !ok {
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid log file"})
 		return
@@ -217,8 +210,17 @@ func (h *Handler) Logs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	logPath := filepath.Join(h.logsDir, logName)
-	result := tailFile(logPath, lines)
+	var result []string
+	if h.logsDir != "" {
+		logPath := filepath.Join(h.logsDir, logName)
+		result = tailFile(logPath, lines)
+	}
+	if file == "strata" && len(result) == 0 && h.logHub != nil {
+		result = h.logHub.Tail(lines)
+	}
+	if result == nil {
+		result = []string{}
+	}
 	json.NewEncoder(w).Encode(map[string]interface{}{"lines": result})
 }
 

@@ -3,6 +3,7 @@ package engines
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -83,6 +84,7 @@ type TVEngine struct {
 	plexTVLib int
 	tvDir     string
 	logger    *log.Logger
+	logCloser io.Closer
 	registry  map[string]TVEpisodeEntry
 	stats     TVSyncStats
 
@@ -108,7 +110,7 @@ func NewTVEngine(cfg TVEngineConfig) *TVEngine {
 		cfg.Weights = cfg.QualityScoring.TVWeights()
 	}
 
-	logger := openSyncLogger(cfg.LogsDir, "tv-sync.log", "TVSync")
+	logger, logCloser := openSyncLogger(cfg.LogsDir, "tv-sync.log", "TVSync")
 
 	workerCfg := TVWorkerConfig{
 		Services:       cfg.Services,
@@ -139,6 +141,7 @@ func NewTVEngine(cfg TVEngineConfig) *TVEngine {
 		plexTVLib:       cfg.SectionID,
 		tvDir:           cfg.TVDir,
 		logger:          logger,
+		logCloser:       logCloser,
 		deadEpisodeKeys: make(map[string]bool),
 		deadPackHashes:  make(map[string]bool),
 		exclLanguages:   ExcludedLanguageSet(cfg.Language.ExcludedFlags),
@@ -150,6 +153,14 @@ func NewTVEngine(cfg TVEngineConfig) *TVEngine {
 	}
 
 	return e
+}
+
+// Close closes the underlying rotating log file, if any.
+func (e *TVEngine) Close() error {
+	if e == nil || e.logCloser == nil {
+		return nil
+	}
+	return e.logCloser.Close()
 }
 
 // Worker returns the underlying TVWorker instance.

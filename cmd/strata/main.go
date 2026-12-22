@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -102,6 +103,34 @@ func main() {
 	}
 
 	logging.SetLevel(cfg.LogLevel)
+	var strataLogWriter *logging.RotatingFileWriter
+	if cfg.LogDir != "" {
+		logPath := filepath.Join(cfg.LogDir, "strata.log")
+		if rot, err := logging.NewRotatingFileWriter(logging.RotatingFileOptions{
+			Path:       logPath,
+			MaxBytes:   logging.DefaultRotateMaxBytes,
+			MaxBackups: logging.DefaultRotateMaxBackups,
+		}); err != nil {
+			logger.Printf("WARNING: failed to open log file %s: %v (logging to stdout only)", logPath, err)
+		} else {
+			strataLogWriter = rot
+			logging.SetDefaultOutput(logging.Tee(os.Stdout, rot))
+		}
+	}
+	var syncLogClosers []io.Closer
+	var closeLogsOnce sync.Once
+	closeLogs := func() {
+		closeLogsOnce.Do(func() {
+			for _, c := range syncLogClosers {
+				_ = c.Close()
+			}
+			logging.SetDefaultOutput(os.Stdout)
+			if strataLogWriter != nil {
+				_ = strataLogWriter.Close()
+			}
+		})
+	}
+	defer closeLogs()
 	cfg.LogConfig(logger.Standard())
 
 	stateDir := cfg.RootPath
@@ -470,43 +499,46 @@ func main() {
 	schedCfg := toSchedulerConfig(cfg.Scheduler)
 	invalidateSyncRemovedPath := buildSyncPathInvalidator(&cfg, fuseFS, streamMgr, playbackRegistry, metaCache, dirCache, streamCache)
 
-	startLogTruncator(cfg.LogDir, stopChan)
+	movieEng := engines.NewMovieEngine(engines.MovieEngineConfig{
+		Services:       appServices,
+		MoviesDir:      filepath.Join(cfg.Storage.PhysicalSourcePath, "movies"),
+		LogsDir:        cfg.LogDir,
+		SectionID:      cfg.MediaServer.Libraries.Movies,
+		Language:       cfg.Language,
+		QualityScoring: cfg.QualityScoringConfig,
+		Discovery:      cfg.Discovery.Movies,
+		Upgrade:        cfg.Upgrade.Movies,
+		InvalidatePath: invalidateSyncRemovedPath,
+	})
+	tvEng := engines.NewTVEngine(engines.TVEngineConfig{
+		Services:       appServices,
+		TVDir:          filepath.Join(cfg.Storage.PhysicalSourcePath, "tv"),
+		LogsDir:        cfg.LogDir,
+		SectionID:      cfg.MediaServer.Libraries.TV,
+		Language:       cfg.Language,
+		QualityScoring: cfg.QualityScoringConfig,
+		Discovery:      cfg.Discovery.TV,
+		Upgrade:        cfg.Upgrade.TV,
+		InvalidatePath: invalidateSyncRemovedPath,
+	})
+	watchlistEng := engines.NewWatchlistEngine(engines.WatchlistConfig{
+		Services:       appServices,
+		MoviesDir:      filepath.Join(cfg.Storage.PhysicalSourcePath, "movies"),
+		TVDir:          filepath.Join(cfg.Storage.PhysicalSourcePath, "tv"),
+		LogsDir:        cfg.LogDir,
+		MovieSectionID: cfg.MediaServer.Libraries.Movies,
+		TVSectionID:    cfg.MediaServer.Libraries.TV,
+		QualityScoring: cfg.QualityScoringConfig,
+		Language:       cfg.Language,
+		InvalidatePath: invalidateSyncRemovedPath,
+	})
+	syncLogClosers = []io.Closer{movieEng, tvEng, watchlistEng}
 
 	syncersMu.Lock()
 	syncers = map[string]scheduler.Syncer{
-		"movies": engines.NewMovieEngine(engines.MovieEngineConfig{
-			Services:       appServices,
-			MoviesDir:      filepath.Join(cfg.Storage.PhysicalSourcePath, "movies"),
-			LogsDir:        cfg.LogDir,
-			SectionID:      cfg.MediaServer.Libraries.Movies,
-			Language:       cfg.Language,
-			QualityScoring: cfg.QualityScoringConfig,
-			Discovery:      cfg.Discovery.Movies,
-			Upgrade:        cfg.Upgrade.Movies,
-			InvalidatePath: invalidateSyncRemovedPath,
-		}),
-		"tv": engines.NewTVEngine(engines.TVEngineConfig{
-			Services:       appServices,
-			TVDir:          filepath.Join(cfg.Storage.PhysicalSourcePath, "tv"),
-			LogsDir:        cfg.LogDir,
-			SectionID:      cfg.MediaServer.Libraries.TV,
-			Language:       cfg.Language,
-			QualityScoring: cfg.QualityScoringConfig,
-			Discovery:      cfg.Discovery.TV,
-			Upgrade:        cfg.Upgrade.TV,
-			InvalidatePath: invalidateSyncRemovedPath,
-		}),
-		"watchlist": engines.NewWatchlistEngine(engines.WatchlistConfig{
-			Services:       appServices,
-			MoviesDir:      filepath.Join(cfg.Storage.PhysicalSourcePath, "movies"),
-			TVDir:          filepath.Join(cfg.Storage.PhysicalSourcePath, "tv"),
-			LogsDir:        cfg.LogDir,
-			MovieSectionID: cfg.MediaServer.Libraries.Movies,
-			TVSectionID:    cfg.MediaServer.Libraries.TV,
-			QualityScoring: cfg.QualityScoringConfig,
-			Language:       cfg.Language,
-			InvalidatePath: invalidateSyncRemovedPath,
-		}),
+		"movies":    movieEng,
+		"tv":        tvEng,
+		"watchlist": watchlistEng,
 	}
 	syncersMu.Unlock()
 
@@ -627,6 +659,7 @@ func main() {
 		sigChan:          sigChan,
 		httpSrv:          httpSrv,
 		bgWg:             &bgWg,
+		closeLogs:        closeLogs,
 	})
 
 	server.Wait()

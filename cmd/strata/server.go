@@ -549,6 +549,7 @@ type shutdownConfig struct {
 	sigChan          chan os.Signal
 	httpSrv          *http.Server
 	bgWg             *sync.WaitGroup
+	closeLogs        func()
 }
 
 // setupGracefulShutdown installs signal handlers for SIGINT/SIGTERM and manages
@@ -632,8 +633,14 @@ func setupGracefulShutdown(cfg shutdownConfig) {
 
 	if cfg.restartRequested != nil && cfg.restartRequested() {
 		logger.Println("Restarting process (exit code 75)...")
+		if cfg.closeLogs != nil {
+			cfg.closeLogs()
+		}
 		os.Exit(75)
 	}
 	logger.Println("Shutdown complete.")
+	if cfg.closeLogs != nil {
+		cfg.closeLogs()
+	}
 	os.Exit(0)
 }

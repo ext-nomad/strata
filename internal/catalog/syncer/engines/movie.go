@@ -3,6 +3,7 @@ package engines
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"path/filepath"
 	"strconv"
@@ -53,6 +54,7 @@ type MovieEngine struct {
 	sectionID     int
 	exclLanguages map[string]bool
 	logger        *log.Logger
+	logCloser     io.Closer
 	worker        *MovieWorker
 	discovery     bool
 	upgrade       bool
@@ -70,7 +72,7 @@ func NewMovieEngine(cfg MovieEngineConfig) *MovieEngine {
 		cfg.Weights = cfg.QualityScoring.MovieWeights()
 	}
 
-	logger := openSyncLogger(cfg.LogsDir, "movies-sync.log", "MovieSync")
+	logger, logCloser := openSyncLogger(cfg.LogsDir, "movies-sync.log", "MovieSync")
 
 	workerCfg := MovieWorkerConfig{
 		Services:       cfg.Services,
@@ -102,10 +104,19 @@ func NewMovieEngine(cfg MovieEngineConfig) *MovieEngine {
 		sectionID:     cfg.SectionID,
 		exclLanguages: ExcludedLanguageSet(cfg.Language.ExcludedFlags),
 		logger:        logger,
+		logCloser:     logCloser,
 		worker:        NewMovieWorker(workerCfg),
 		discovery:     cfg.Discovery,
 		upgrade:       cfg.Upgrade,
 	}
+}
+
+// Close closes the underlying rotating log file, if any.
+func (e *MovieEngine) Close() error {
+	if e == nil || e.logCloser == nil {
+		return nil
+	}
+	return e.logCloser.Close()
 }
 
 // Name returns the engine identifier.

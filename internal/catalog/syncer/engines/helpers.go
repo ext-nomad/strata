@@ -31,14 +31,23 @@ func defaultLogsDir() string {
 	return filepath.Join(binDir, "logs")
 }
 
-func openSyncLogger(logsDir, filename, module string) *log.Logger {
+const (
+	syncLogMaxBytes   int64 = 5 << 20 // 5 MiB per active sync log
+	syncLogMaxBackups       = 3       // <= 20 MiB per sync log including active file
+)
+
+func openSyncLogger(logsDir, filename, module string) (*log.Logger, io.Closer) {
 	if logsDir != "" {
-		_ = os.MkdirAll(logsDir, 0755)
-		if f, err := os.OpenFile(filepath.Join(logsDir, filename), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); err == nil {
-			return logging.NewStd(module, io.MultiWriter(os.Stdout, f))
+		path := filepath.Join(logsDir, filename)
+		if rot, err := logging.NewRotatingFileWriter(logging.RotatingFileOptions{
+			Path:       path,
+			MaxBytes:   syncLogMaxBytes,
+			MaxBackups: syncLogMaxBackups,
+		}); err == nil {
+			return logging.NewStd(module, logging.Tee(os.Stdout, rot)), rot
 		}
 	}
-	return logging.NewStd(module, os.Stdout)
+	return logging.NewStd(module, os.Stdout), nil
 }
 
 // BlacklistData holds blocked hashes and titles.

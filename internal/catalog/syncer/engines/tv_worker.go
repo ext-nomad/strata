@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -105,8 +106,9 @@ type TVWorkerConfig struct {
 type TVWorker struct {
 	clientSource
 	tvDir   string
-	limiter *rate.Limiter
-	logger  *log.Logger
+	limiter   *rate.Limiter
+	logger    *log.Logger
+	logCloser io.Closer
 
 	registry map[string]TVEpisodeEntry
 
@@ -128,8 +130,9 @@ type TVWorker struct {
 // NewTVWorker creates a new TVWorker instance.
 func NewTVWorker(cfg TVWorkerConfig) *TVWorker {
 	logger := cfg.Logger
+	var logCloser io.Closer
 	if logger == nil {
-		logger = openSyncLogger(cfg.LogsDir, "tv-sync.log", "TVWorker")
+		logger, logCloser = openSyncLogger(cfg.LogsDir, "tv-sync.log", "TVWorker")
 	}
 
 	w := &TVWorker{
@@ -144,6 +147,7 @@ func NewTVWorker(cfg TVWorkerConfig) *TVWorker {
 		tvDir:            cfg.TVDir,
 		limiter:          rate.NewLimiter(rate.Every(500*time.Millisecond), 1),
 		logger:           logger,
+		logCloser:        logCloser,
 		processedThisRun: make(map[string]bool),
 		deadEpisodeKeys:  make(map[string]bool),
 		deadPackHashes:   make(map[string]bool),
@@ -163,6 +167,14 @@ func NewTVWorker(cfg TVWorkerConfig) *TVWorker {
 	w.blacklist = w.loadBlacklist()
 
 	return w
+}
+
+// Close closes the rotating log file owned by this worker, if any.
+func (w *TVWorker) Close() error {
+	if w == nil || w.logCloser == nil {
+		return nil
+	}
+	return w.logCloser.Close()
 }
 
 // Registry returns the in-memory episode registry.

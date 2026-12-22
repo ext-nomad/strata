@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -95,6 +96,7 @@ type MovieWorker struct {
 	clientSource
 	moviesDir string
 	logger    *log.Logger
+	logCloser io.Closer
 
 	// Negative caches
 	noMKVCache     map[string]CacheEntry
@@ -153,8 +155,9 @@ type streamSearch struct {
 // NewMovieWorker creates a new MovieWorker instance.
 func NewMovieWorker(cfg MovieWorkerConfig) *MovieWorker {
 	logger := cfg.Logger
+	var logCloser io.Closer
 	if logger == nil {
-		logger = openSyncLogger(cfg.LogsDir, "movie-worker.log", "MovieWork")
+		logger, logCloser = openSyncLogger(cfg.LogsDir, "movie-worker.log", "MovieWork")
 	}
 
 	w := &MovieWorker{
@@ -168,6 +171,7 @@ func NewMovieWorker(cfg MovieWorkerConfig) *MovieWorker {
 		},
 		moviesDir: cfg.MoviesDir,
 		logger:    logger,
+		logCloser: logCloser,
 
 		invalidatePath: cfg.InvalidatePath,
 
@@ -181,6 +185,14 @@ func NewMovieWorker(cfg MovieWorkerConfig) *MovieWorker {
 	w.refreshCachesFromDB()
 
 	return w
+}
+
+// Close closes the rotating log file owned by this worker, if any.
+func (w *MovieWorker) Close() error {
+	if w == nil || w.logCloser == nil {
+		return nil
+	}
+	return w.logCloser.Close()
 }
 
 // ScanLibrary scans the movies directory and indexes existing .mkv stubs.

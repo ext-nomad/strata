@@ -78,15 +78,18 @@ func (h *LogHub) Publish(lines []string) {
 	h.mu.Unlock()
 }
 
-// Subscribe returns up to tail buffered lines, a live batch channel, and an unsubscribe function.
-func (h *LogHub) Subscribe(tail int) (initial []string, ch <-chan []string, unsub func()) {
-	if h == nil {
-		return []string{}, nil, func() {}
+// Tail returns up to the last n buffered lines without registering a subscriber.
+func (h *LogHub) Tail(n int) []string {
+	if h == nil || n <= 0 {
+		return []string{}
 	}
-	subCh := make(chan []string, 64)
-
 	h.mu.Lock()
-	initial = []string{}
+	defer h.mu.Unlock()
+	return h.tailLocked(n)
+}
+
+func (h *LogHub) tailLocked(tail int) []string {
+	initial := []string{}
 	if tail > 0 && h.count > 0 && h.cap > 0 && len(h.ring) == h.cap {
 		n := min(tail, h.count)
 		initial = make([]string, n)
@@ -97,6 +100,18 @@ func (h *LogHub) Subscribe(tail int) (initial []string, ch <-chan []string, unsu
 			copy(initial[first:], h.ring[:n-first])
 		}
 	}
+	return initial
+}
+
+// Subscribe returns up to tail buffered lines, a live batch channel, and an unsubscribe function.
+func (h *LogHub) Subscribe(tail int) (initial []string, ch <-chan []string, unsub func()) {
+	if h == nil {
+		return []string{}, nil, func() {}
+	}
+	subCh := make(chan []string, 64)
+
+	h.mu.Lock()
+	initial = h.tailLocked(tail)
 	if h.subs == nil {
 		h.subs = make(map[chan []string]struct{})
 	}

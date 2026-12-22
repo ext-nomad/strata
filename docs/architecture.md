@@ -30,7 +30,7 @@ internal/cache (Store, RAM, WarmStore)      internal/swarm (Engine, L2 buffer 20
 - **Hybrid 80/20 USMA memory profile:** L2 acts as a thin piece-assembly buffer (~20% of RAM budget, `128-256 MB`, floor `96 MB`). L1 (`cache.RAM`) holds ~80% (`384 MB` at 512 MB, `816 MB` at 1024 MB) for playhead lead, rewind window, and L1 edge-pinning without double-pinning pieces.
 - **Inferred playback and pause baseline:** Handle promotion (`TierProbe -> TierInferredWarm -> TierInferredSteady`) and pause/backpressure detection run from POSIX read patterns (serialized under per-handle `promoMu` and applied via `Manager.OnHandlePromoted`). HTTP webhooks speed up promotion to `TierConfirmed` and grace handling.
 - **Optional SSD warmup with L1 fallback:** On-disk head/tail warmup (`WarmStore`: Head 64 MB / Tail 16 MB with `.cov` tail-proof gate) speeds up cold starts and metadata probes. When `warmup.use_disk` is false, `cache.RAM` pins head/tail edges (up to 16 MB per edge) in L1 and clears them on `DeletePlayhead` / `EvictPath`.
-- **Vendored `anacrolix/torrent` patches:** Deadline-driven scheduling, tail-hedging, request stealing, peer churn/ejection, `AdaptiveShield` parole, interruptible per-torrent rate limiting, peer bans, and hot-swappable IP blocklists live in `patches/anacrolix-torrent.patch`, checked byte-for-byte against upstream `v1.63.0`.
+- **Vendored `anacrolix/torrent` patches:** Deadline-driven scheduling, tail-hedging, request stealing, peer churn/ejection, `PieceParole` poisoner isolation, interruptible per-torrent rate limiting, `PeerBan` peer bans, and hot-swappable IP blocklists live in `patches/anacrolix-torrent.patch`, checked byte-for-byte against upstream `v1.63.0`.
 - **No UPnP or BoltDB:** UPnP port forwarding and BoltDB storage backends are excluded from the vendored BitTorrent tree in favor of explicit network/proxy config and RAM-only L2 caching.
 - **DI and shared wiring:** Core packages avoid mutable package-level globals, `init()` side effects, production test seams, and reverse imports on `internal/catalog/*`, `internal/services/*`, `internal/monitor/*`, or `cmd/*`. Shared core wiring lives in `internal/wiring` and is used by both `cmd/strata/main.go` and `test/e2e/env.go`.
 
@@ -47,7 +47,7 @@ internal/cache (Store, RAM, WarmStore)      internal/swarm (Engine, L2 buffer 20
 | `internal/stream` | `internal/cache`, `internal/metadb`, `internal/policy`, `internal/swarm`, `pkg/logging` | DI root `*stream.Manager` (`paths map[string]*pathState`, refcount, single `Release()`), `FileSession`, progressive `Pump` (USMA lead control, `reconcileSwarm`, `SwarmThrottle`, backpressure), `flightTable` (in-flight chunk deduplication), `Registry` / `PlaybackState` and webhooks, `Tuner`, `CleanupManager`, `RunHandleGC`. |
 | `internal/fuse` | `internal/cache`, `internal/metadb`, `internal/policy`, `internal/stream`, `internal/swarm`, `internal/telemetry`, `pkg/logging` | DI root `*fuse.FS` over `go-fuse/v2`: `Root`, `DirNode`, `FileNode`, `FileHandle` (`promoMu`), `FOPEN_DIRECT_IO` / `MaxReadAhead: 0`, sharded `InodeMap`, `LRUCache`, generation-guarded `DirCache`, context-cancellable `StartupCacheBuilder`, `Mount`/`Unmount`. |
 | `internal/wiring` | `internal/cache`, `internal/fuse`, `internal/metadb`, `internal/stream`, `internal/swarm`, `pkg/logging` | Shared core wiring (`NewSQLiteTorrentStore`, `BindWarmStore`, `NewSessionFactory`, `NewPieceCorruptionHandler`, `NewStrictEscalationHandler`, `BindSessionReleaseCallback`, `NewPlaybackWebhookHandler`), used by both `cmd/strata` and `test/e2e/env.go`. |
-| `cmd/strata` | All layers | Composition root (`main.go`, `wiring.go`, `server.go`, `remover.go`, `log_truncator.go`, `version.go`). |
+| `cmd/strata` | All layers | Composition root (`main.go`, `wiring.go`, `server.go`, `remover.go`, `version.go`) and rotating file logging (`pkg/logging.RotatingFileWriter` in `$LOG_DIR`). |
 
 Outer subsystems (`internal/catalog/*`, `internal/services`, `internal/monitor/{collector,dashboard,logtail}`) sit outside the core DAG. The core never imports them; `internal/catalog/providers/swarmclient` adapts `*swarm.Engine`, and `internal/monitor/collector` reads core state through narrow adapters.
 
@@ -113,10 +113,10 @@ Outer subsystems (`internal/catalog/*`, `internal/services`, `internal/monitor/{
 - **Adaptive pipeline (`adaptive-pipeline.go`, `peerconn.go`):** Per-peer request queue sizing based on windowed minimum delivery latency (`windowedMin`), clamped to `PeerMaxRequests` including cold start.
 - **Request stealing (`steal-request-grace.go`, `peer-latency.go`, `requesting.go`):** Per-peer mean delivery latency grace (`peerStealGrace`, capped at `peerGraceMin` for urgent pieces within `urgentHorizon`).
 - **Tail-hedging and circuit breaker (`strata_hedge.go`, `torrent.go`, `peerconn.go`, `requesting.go`):** Size-keyed rolling p95 latency (`chunkP95`, `2x p95` trigger) tail-hedging for urgent pieces with a per-torrent circuit breaker (cancelled on `Torrent.close()`), `PeerMaxRequests` enforcement, per-`PeerConn` `hedgedRequests` tracking (preventing duplicate `pp.Request` / BEP 6 disconnects), cleanup on `pp.Choke` / `remoteRejectedRequest` / `deletePeerConn`, and race-free `hedgeWatchdogRunning` lifecycle.
-- **Peer management and `AdaptiveShield` (`strata_streaming.go`, `strata_parole.go`, `client.go`, `torrent.go`):**
+- **Peer management, `PieceParole`, and `PeerBan` (`strata_streaming.go`, `strata_parole.go`, `peer_ban.go`, `client.go`, `torrent.go`):**
   - `PEXChurn` (`churnIfUseless`): probes new peers over a 3s window and drops peers lacking urgent pieces (within `activeDeadlineHorizon = 2m`) under slot pressure with escalating cooldowns and bounded map pruning.
   - `OutlierEject` (`maybeEjectOutlierPeer`): drops chronic slow outliers relative to swarm median EWMA while protecting sole-source peers (`peerIsSolePieceSource`) and marking `probed: true` on eject.
-  - `AdaptiveShield` and parole (`strata_parole.go`): isolates suspected poisoners/slow peers and wakes peers cleanly on parole reset (`activeParolePeerLocked`).
+  - `PieceParole` (`strata_parole.go`): isolates suspected poisoners on failing pieces and wakes peers cleanly on parole reset (`activeParolePeerLocked`). This runs independently of `internal/swarm`'s `AdaptiveShield`, which governs `FAST`/`STRICT` read mode transitions on piece corruption.
   - Per-torrent `SwarmBraking`: atomic flags (`SetSwarmBraking` / `IsSwarmBraking`) pause `TailHedge` and `PeerEject` and filter `brakingTainted` latency samples in `receiveChunkPrologue` while a pump intentionally throttles its swarm.
 - **Interruptible per-torrent rate limiter (`ratelimitreader.go`):** `rateLimitedReader` sleeps in 50 ms quanta and wakes immediately on `done` or switch to `rate.Inf`.
 - **Sole-dirtier peer bans (`peer_ban.go`, `torrent.go`, `client.go`):** IP ban set (`bannedIPs`) persisted via `SetOnBan`, with `LoadBans`, `BannedCount`, and `ResetBans`.
@@ -133,7 +133,7 @@ Outer subsystems (`internal/catalog/*`, `internal/services`, `internal/monitor/{
 
 ## 6. Composition Root, HTTP Surface, and Shutdown (`cmd/strata`)
 
-`cmd/strata` wires the application across 6 files (`main.go`, `wiring.go`, `server.go`, `remover.go`, `log_truncator.go`, `version.go`), delegating core streaming hooks to `internal/wiring`.
+`cmd/strata` wires the application across 5 files (`main.go`, `wiring.go`, `server.go`, `remover.go`, `version.go`), delegating core streaming hooks to `internal/wiring` and configuring rotating log files (`strata.log`, `*-sync.log`) via `pkg/logging.RotatingFileWriter`.
 
 The HTTP server runs on a dedicated `http.NewServeMux()` with `ReadHeaderTimeout: 10s`:
 
@@ -156,7 +156,7 @@ Background loops (`TTFF.RunCleanup`, `RunHandleGC`, hourly DB maintenance, `sche
 8. `swarmEng.Close()`, then `stateDB.Close()`.
 9. `server.Unmount()` and `fuse.Unmount(mount)`.
 10. `streamCache.Close()`.
-11. Exit (`75` on requested restart, else `0`).
+11. Close rotating log files and exit (`75` on requested restart, else `0`).
 
 ## 7. Testing and Verification
 

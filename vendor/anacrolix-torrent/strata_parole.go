@@ -90,7 +90,7 @@ func (t *Torrent) assignParolePeerLocked(piece pieceIndex, exclude *PeerConn) {
 	}
 	t.parolePieces[piece] = struct{}{}
 	t.logger.Levelf(log.Warning,
-		"[AdaptiveShield] piece %d failed %d hashes with multiple peers — isolating retry to %v",
+		"[PieceParole] piece %d failed %d hashes with multiple peers — isolating retry to %v",
 		piece, ps.failedHashCount, candidate.RemoteAddr)
 	t.ensureHedgeWatchdog()
 }

@@ -17,6 +17,15 @@ func TestLogHub_RingWrapAroundTailAndSlowSubscriber(t *testing.T) {
 	if want := []string{"L2", "L3"}; !reflect.DeepEqual(initSmall, want) {
 		t.Fatalf("before wrap tail<count: got %v, want %v", initSmall, want)
 	}
+	if got := hub.Tail(2); !reflect.DeepEqual(got, []string{"L2", "L3"}) {
+		t.Fatalf("Tail before wrap: got %v, want [L2 L3]", got)
+	}
+	if got := hub.Tail(0); len(got) != 0 {
+		t.Fatalf("Tail(0): got %v, want empty", got)
+	}
+	if got := (*LogHub)(nil).Tail(5); len(got) != 0 {
+		t.Fatalf("nil Tail: got %v, want empty", got)
+	}
 
 	initAll, _, unsubAll := hub.Subscribe(10) // tail >= count
 	defer unsubAll()
@@ -44,6 +53,12 @@ func TestLogHub_RingWrapAroundTailAndSlowSubscriber(t *testing.T) {
 	defer unsubWrapMore()
 	if want := []string{"L3", "L4", "L5", "L6"}; !reflect.DeepEqual(initWrapMore, want) {
 		t.Fatalf("after wrap tail>count: got %v, want %v", initWrapMore, want)
+	}
+	if got := hub.Tail(3); !reflect.DeepEqual(got, []string{"L4", "L5", "L6"}) {
+		t.Fatalf("Tail after wrap tail<count: got %v, want [L4 L5 L6]", got)
+	}
+	if got := hub.Tail(99); !reflect.DeepEqual(got, []string{"L3", "L4", "L5", "L6"}) {
+		t.Fatalf("Tail after wrap tail>count: got %v, want [L3 L4 L5 L6]", got)
 	}
 
 	// 3. Batch larger than cap: ring keeps last 4, live subscriber receives full batch

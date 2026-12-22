@@ -496,9 +496,11 @@ func TestCollector_ParseShieldEvents(t *testing.T) {
 	lines := fmt.Sprintf(
 		"[Swarm-----] %s [AdaptiveShield] hash=deadbeef Corruption detected for piece 4 - Force STRICT mode (Shield: ACTIVE, cycle 1, need 30s clean + 4 verified pieces)\n"+
 			"[Core------] %s [PieceCorruption] Corruption detected for hash deadbeef piece 4 (len 8388608)\n"+
-			"[Swarm-----] %s [AdaptiveShield] smart banned peer 1.2.3.4 for piece 4 — ban applied\n"+
+			"[Swarm-----] %s [PieceParole] piece 4 failed 2 hashes with multiple peers — isolating retry to 1.2.3.5:51413\n"+
+			"[Swarm-----] %s [PeerBan] evicting peer 1.2.3.6: sole dirtier of piece 4 — ban applied\n"+
+			"[Swarm-----] %s [PeerBan] smart banned peer 1.2.3.4 for piece 4 — ban applied\n"+
 			"[Swarm-----] %s [AdaptiveShield] hash=deadbeef Clean streak detected (30.000000s) - Restoring FAST mode (Shield: OFF)\n",
-		ts, ts, ts, ts,
+		ts, ts, ts, ts, ts, ts,
 	)
 	if err := os.WriteFile(filepath.Join(dir, "strata.log"), []byte(lines), 0644); err != nil {
 		t.Fatalf("write strata.log: %v", err)
@@ -507,7 +509,7 @@ func TestCollector_ParseShieldEvents(t *testing.T) {
 	c := New(Config{LogsDir: dir})
 	events := c.parseShieldEvents()
 
-	want := []string{"strict", "corruption", "corruption", "restore"}
+	want := []string{"strict", "corruption", "corruption", "corruption", "corruption", "restore"}
 	if len(events) != len(want) {
 		t.Fatalf("expected %d events, got %d: %+v", len(want), len(events), events)
 	}

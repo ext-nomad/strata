@@ -2957,7 +2957,7 @@ func (t *Torrent) pieceHashed(piece pieceIndex, passed bool, hashIoErr error) {
 						ipStr := ip.String()
 						if _, alreadyBanned := t.cl.bannedIPs.LoadOrStore(ipStr, struct{}{}); !alreadyBanned {
 							t.logger.Levelf(log.Warning,
-								"[AdaptiveShield] evicting peer %v: sole dirtier of piece %v — ban applied",
+								"[PeerBan] evicting peer %v: sole dirtier of piece %v — ban applied",
 								ipStr, piece)
 							t.cl.notifyBan(ipStr)
 						}
@@ -3150,7 +3150,7 @@ func (t *Torrent) finishHash(index pieceIndex) {
 				ipStr := peer.Unmap().String()
 				if _, alreadyBanned := t.cl.bannedIPs.LoadOrStore(ipStr, struct{}{}); !alreadyBanned {
 					t.logger.Levelf(log.Warning,
-						"[AdaptiveShield] smart banned peer %v for piece %v — ban applied",
+						"[PeerBan] smart banned peer %v for piece %v — ban applied",
 						ipStr, index)
 					t.cl.notifyBan(ipStr)
 				}

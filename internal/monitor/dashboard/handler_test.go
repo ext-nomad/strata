@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -20,6 +22,7 @@ import (
 	"strata/internal/config"
 	"strata/internal/monitor/collector"
 	"strata/internal/services"
+	"strata/pkg/logging"
 )
 
 type mockMediaServer struct {
@@ -358,5 +361,46 @@ func TestHandler_HotReloadMediaServer(t *testing.T) {
 	}
 	if body2 := w2.Body.String(); body2 != "img-from-srv2" {
 		t.Errorf("expected body 'img-from-srv2', got %q", body2)
+	}
+}
+
+func TestHandler_LogsDiskAndHubFallback(t *testing.T) {
+	logsDir := t.TempDir()
+	hub := logging.NewHub(16)
+	hub.Publish([]string{"hub-1", "hub-2", "hub-3"})
+
+	h := New(HandlerConfig{
+		LogsDir: logsDir,
+		LogHub:  hub,
+	})
+
+	// 1. Missing strata.log falls back to LogHub.Tail.
+	req := httptest.NewRequest(http.MethodGet, "/api/logs?file=strata&lines=2", nil)
+	w := httptest.NewRecorder()
+	h.Logs(w, req)
+	var res struct {
+		Lines []string `json:"lines"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode hub fallback response: %v", err)
+	}
+	if len(res.Lines) != 2 || res.Lines[0] != "hub-2" || res.Lines[1] != "hub-3" {
+		t.Fatalf("hub fallback lines = %v, want [hub-2 hub-3]", res.Lines)
+	}
+
+	// 2. When strata.log exists on disk, disk lines take precedence.
+	strataLog := filepath.Join(logsDir, "strata.log")
+	if err := os.WriteFile(strataLog, []byte("disk-1\ndisk-2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "/api/logs?file=strata&lines=10", nil)
+	w2 := httptest.NewRecorder()
+	h.Logs(w2, req2)
+	res.Lines = nil
+	if err := json.Unmarshal(w2.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode disk response: %v", err)
+	}
+	if len(res.Lines) != 2 || res.Lines[0] != "disk-1" || res.Lines[1] != "disk-2" {
+		t.Fatalf("disk lines = %v, want [disk-1 disk-2]", res.Lines)
 	}
 }
