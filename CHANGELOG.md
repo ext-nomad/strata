@@ -2,6 +2,13 @@
 
 All notable changes to Strata are documented in this file.
 
+## [1.1.2] - 2026-12-30
+
+### Changed
+
+- Hardened `docker/Dockerfile` into a distroless `FROM scratch` runtime image containing only `strata`, `tini`, `fusermount3` with its minimal `musl` runtime libraries, `/etc/fuse.conf`, and `ca-certificates-bundle`, removing `apk`, `/bin/sh`, `busybox`, `curl`, `libcurl`, OpenSSL (`libssl`/`libcrypto`), `tzdata` files, and all SUID/SGID bits.
+- Moved container startup supervision (persistent-volume warning, stale FUSE mount cleanup, Control Panel exit-75 restart loop, and signal forwarding) and HTTP health checks into `cmd/strata` (`--entrypoint`, `--healthcheck`, `--version`), embedding Go `time/tzdata` in the binary and removing `docker/docker-entrypoint.sh`.
+
 ## [1.1.1] - 2026-12-30
 
 ### Fixed
