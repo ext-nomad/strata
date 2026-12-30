@@ -6,7 +6,7 @@
 # Usage:
 #   ./scripts/bump-anacrolix.sh <NEW_TAG> [--dry-run]
 # Example:
-#   ./scripts/bump-anacrolix.sh v1.63.0 --dry-run
+#   ./scripts/bump-anacrolix.sh v1.66.2 --dry-run
 
 set -euo pipefail
 
@@ -51,7 +51,12 @@ echo "Target upstream version:  ${NEW_TAG}"
 
 TMP_BASE="${TMPDIR:-/tmp}"
 CACHE_DIR="${TMP_BASE%/}/anacrolix-torrent-${NEW_TAG}"
-if [ ! -f "${CACHE_DIR}/go.mod" ]; then
+cache_is_valid() {
+    [ -f "$1/go.mod" ] &&
+        git -C "$1" rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
+        [ -z "$(git -C "$1" status --porcelain 2>/dev/null)" ]
+}
+if ! cache_is_valid "${CACHE_DIR}"; then
     rm -rf "${CACHE_DIR}"
     echo "Cloning anacrolix/torrent ${NEW_TAG} into ${CACHE_DIR}..."
     git clone --quiet --depth 1 --branch "${NEW_TAG}" "${ANACROLIX_REPO}" "${CACHE_DIR}"
@@ -71,7 +76,8 @@ echo "Filtering upstream tree according to Strata vendoring rules..."
 (
     cd "${TARGET_VENDOR_DIR}"
     rm -rf .git .github .circleci cmd testdata tests test internal/testutil internal/cmd fs/tfstest testing.go bad-storage.go bad_storage.go Dockerfile TODO
-    rm -f portfwd.go
+    rm -f portfwd.go webtorrent-enabled.go webrtc.go wstracker.go
+    rm -rf webtorrent
     find . -type d -name testdata -exec rm -rf {} +
     rm -rf iplist/cmd mse/cmd storage/test storage/possum/lib
     rm -f .gitignore .gitmodules .golangci.yml .deepsource.toml justfile go.work go.work.sum

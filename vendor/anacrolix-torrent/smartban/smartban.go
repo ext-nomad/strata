@@ -81,9 +81,3 @@ func (me *Cache[Peer, BlockKey, Hash]) HasBlocks() bool {
 	defer me.lock.RUnlock()
 	return len(me.blocks) != 0
 }
-
-func (me *Cache[Peer, BlockKey, Hash]) ForgetBlock(key BlockKey) {
-	me.lock.Lock()
-	defer me.lock.Unlock()
-	delete(me.blocks, key)
-}

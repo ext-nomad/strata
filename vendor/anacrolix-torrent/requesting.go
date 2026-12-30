@@ -3,13 +3,9 @@ package torrent
 import (
 	"cmp"
 	"context"
-	"encoding/gob"
-	"fmt"
-	"log/slog"
 	"runtime/pprof"
 	"time"
 	"unique"
-	"unsafe"
 
 	"github.com/RoaringBitmap/roaring/v2"
 	g "github.com/anacrolix/generics"
@@ -35,40 +31,10 @@ func (t *Torrent) requestStrategyPieceOrderState(i int) requestStrategy.PieceReq
 	}
 	return requestStrategy.PieceRequestOrderState{
 		Priority:     prio,
-		Partial:      t.piecePartiallyDownloaded(pieceIndex(i)),
+		Partial:      t.piecePartiallyDownloaded(i),
 		Availability: t.piece(i).availability(),
 		Deadline:     deadline,
 	}
-}
-
-func init() {
-	gob.Register(peerId{})
-}
-
-type peerId struct {
-	*Peer
-	ptr uintptr
-}
-
-func (p peerId) Uintptr() uintptr {
-	return p.ptr
-}
-
-func (p peerId) GobEncode() (b []byte, _ error) {
-	b = unsafe.Slice((*byte)(unsafe.Pointer(&p.ptr)), unsafe.Sizeof(p.ptr))
-	return
-}
-
-func (p *peerId) GobDecode(b []byte) error {
-	if uintptr(len(b)) != unsafe.Sizeof(p.ptr) {
-		panic(len(b))
-	}
-	ptr := unsafe.Pointer(&b[0])
-	p.ptr = *(*uintptr)(ptr)
-	slog.Debug("decoded peerId", "ptr", fmt.Sprintf("%p", ptr))
-	dst := unsafe.Slice((*byte)(unsafe.Pointer(&p.Peer)), unsafe.Sizeof(p.Peer))
-	copy(dst, b)
-	return nil
 }
 
 type (
@@ -84,38 +50,11 @@ type desiredPeerRequests struct {
 	requestIndexes []RequestIndex
 	peer           *PeerConn
 	pieceStates    *peerRequestPieceStates
+	// The generation of pieceStates this was built against. The states are shared by all the
+	// Torrent's peers, so if someone else fills them while we're still sorting, our comparisons are
+	// against another peer's states.
 	pieceStatesGen uint64
 	readerCursors  map[pieceIndex]RequestIndex
-}
-
-func (p *desiredPeerRequests) chunkRank(piece pieceIndex, r RequestIndex) uint64 {
-	if cur, ok := p.readerCursors[piece]; ok && r < cur {
-		return 1<<32 + uint64(r)
-	}
-	return uint64(r)
-}
-
-func (t *Torrent) readerCursors() map[pieceIndex]RequestIndex {
-	if len(t.readers) == 0 || !t.haveInfo() {
-		return nil
-	}
-	m := make(map[pieceIndex]RequestIndex, len(t.readers))
-	for r := range t.readers {
-		abs := r.offset + r.getPos()
-		if abs < 0 || abs >= t.length() {
-			continue
-		}
-		req, ok := t.offsetRequest(abs)
-		if !ok {
-			continue
-		}
-		ri := t.requestIndexFromRequest(req)
-		piece := pieceIndex(req.Index)
-		if cur, ok := m[piece]; !ok || ri < cur {
-			m[piece] = ri
-		}
-	}
-	return m
 }
 
 type peerRequestPieceStates struct {
@@ -160,15 +99,15 @@ func (p *desiredPeerRequests) lessByValue(leftRequest, rightRequest RequestIndex
 	// Push requests that can't be served right now to the end. But we don't throw them away unless
 	// there's a better alternative. This is for when we're using the fast extension and get choked
 	// but our requests could still be good when we get unchoked.
-	if p.peer.peerChoking {
+	if p.peer.wireState.PeerChoking() {
 		ml = ml.Bool(
-			!p.peer.peerAllowedFast.Contains(leftPieceIndex),
-			!p.peer.peerAllowedFast.Contains(rightPieceIndex),
+			!p.peer.wireState.PeerAllowedFast().Contains(leftPieceIndex),
+			!p.peer.wireState.PeerAllowedFast().Contains(rightPieceIndex),
 		)
 	}
 	leftPiece := p.pieceStates.Get(leftPieceIndex)
 	rightPiece := p.pieceStates.Get(rightPieceIndex)
-	ml = ml.Int64(leftPiece.DeadlineRank(), rightPiece.DeadlineRank())
+	ml = ml.Then(cmp.Compare(leftPiece.DeadlineRank(), rightPiece.DeadlineRank()))
 	if ml.Ok() {
 		return ml.MustLess()
 	}
@@ -180,10 +119,10 @@ func (p *desiredPeerRequests) lessByValue(leftRequest, rightRequest RequestIndex
 		// the priority through Piece.purePriority, which is probably slower.
 		leftPriority := leftPiece.Priority
 		rightPriority := rightPiece.Priority
-		ml = ml.Int(
+		ml = ml.Then(cmp.Compare(
 			-int(leftPriority),
 			-int(rightPriority),
-		)
+		))
 		if !ml.Ok() {
 			if leftPriority != rightPriority {
 				panic("expected equal")
@@ -194,10 +133,8 @@ func (p *desiredPeerRequests) lessByValue(leftRequest, rightRequest RequestIndex
 	if ml.Ok() {
 		return ml.MustLess()
 	}
-	leftRequestState := t.requestState[leftRequest]
-	rightRequestState := t.requestState[rightRequest]
-	leftPeer := leftRequestState.peer.Value()
-	rightPeer := rightRequestState.peer.Value()
+	leftPeer := t.requestingPeer(leftRequest)
+	rightPeer := t.requestingPeer(rightRequest)
 	// Prefer chunks already requested from this peer.
 	ml = ml.Bool(rightPeer == p.peer, leftPeer == p.peer)
 	// Prefer unrequested chunks.
@@ -207,13 +144,13 @@ func (p *desiredPeerRequests) lessByValue(leftRequest, rightRequest RequestIndex
 	}
 	if leftPeer != nil {
 		// The right peer should also be set, or we'd have resolved the computation by now.
-		ml = ml.Uint64(
-			rightPeer.requestState.Requests.GetCardinality(),
-			leftPeer.requestState.Requests.GetCardinality(),
-		)
+		ml = ml.Then(cmp.Compare(
+			rightPeer.wireState.NumRequests(),
+			leftPeer.wireState.NumRequests(),
+		))
 		// Could either of the lastRequested be Zero? That's what checking an existing peer is for.
-		leftLast := leftRequestState.when
-		rightLast := rightRequestState.when
+		leftLast := t.requestState[leftRequest].when
+		rightLast := t.requestState[rightRequest].when
 		if leftLast.IsZero() || rightLast.IsZero() {
 			panic("expected non-zero last requested times")
 		}
@@ -229,21 +166,21 @@ func (p *desiredPeerRequests) lessByValue(leftRequest, rightRequest RequestIndex
 		// Prefer the highest possible request index, since webseeds prefer the lowest. Additionally,
 		// this should mean remote clients serve in reverse order so we meet webseeds responses in
 		// the middle.
-		ml = ml.Cmp(-cmp.Compare(leftRequest, rightRequest))
+		ml = ml.Then(-cmp.Compare(leftRequest, rightRequest))
 	} else {
-		ml = ml.Int(
+		ml = ml.Then(cmp.Compare(
 			leftPiece.Availability,
-			rightPiece.Availability)
+			rightPiece.Availability))
 		if priority == PiecePriorityReadahead {
 			// TODO: For readahead in particular, it would be even better to consider distance from the
 			// reader position so that reads earlier in a torrent don't starve reads later in the
 			// torrent. This would probably require reconsideration of how readahead priority works.
-			ml = ml.Int(leftPieceIndex, rightPieceIndex)
+			ml = ml.Then(cmp.Compare(leftPieceIndex, rightPieceIndex))
 		} else {
-			ml = ml.Int(t.pieceRequestOrder[leftPieceIndex], t.pieceRequestOrder[rightPieceIndex])
+			ml = ml.Then(cmp.Compare(t.pieceRequestOrder[leftPieceIndex], t.pieceRequestOrder[rightPieceIndex]))
 		}
 	}
-	ml = ml.Uint64(p.chunkRank(leftPieceIndex, leftRequest), p.chunkRank(rightPieceIndex, rightRequest))
+	ml = ml.Then(cmp.Compare(p.chunkRank(leftPieceIndex, leftRequest), p.chunkRank(rightPieceIndex, rightRequest)))
 	return ml.Less()
 }
 
@@ -306,7 +243,7 @@ func (p *PeerConn) getDesiredRequestState() (desired desiredRequestState) {
 				return false, true
 			}
 			requestHeap.pieceStates.Set(pieceIndex, pieceExtra)
-			allowedFast := p.peerAllowedFast.Contains(pieceIndex)
+			allowedFast := p.wireState.PeerAllowedFast().Contains(pieceIndex)
 			t.iterUndirtiedRequestIndexesInPiece(&it, pieceIndex, func(r requestStrategy.RequestIndex) {
 				if !allowedFast {
 					// We must signal interest to request this. TODO: We could set interested if the
@@ -317,12 +254,12 @@ func (p *PeerConn) getDesiredRequestState() (desired desiredRequestState) {
 					// have made the request previously (presumably while unchoked), and haven't had
 					// the peer respond yet (and the request was retained because we are using the
 					// fast extension).
-					if p.peerChoking && !p.requestState.Requests.Contains(r) {
+					if p.wireState.PeerChoking() && !p.requestIndexes().Requests.Contains(r) {
 						// We can't request this right now.
 						return
 					}
 				}
-				cancelled := &p.requestState.Cancelled
+				cancelled := &p.requestIndexes().Cancelled
 				if !cancelled.IsEmpty() && cancelled.Contains(r) {
 					// Can't re-request while awaiting acknowledgement.
 					return
@@ -373,26 +310,12 @@ func requestCandidateLimitFor(chunksPerPiece, nominalMaxRequests int) int {
 }
 
 // Update requests if there's a reason assigned.
-const requestRebuildDebounce = 5 * time.Millisecond
-
 func (p *PeerConn) maybeUpdateActualRequestState() {
 	if p.needRequestUpdate == "" {
 		return
 	}
-	if !p.requestState.Requests.IsEmpty() &&
-		!p.lastRequestUpdate.IsZero() {
-		if elapsed := time.Since(p.lastRequestUpdate); elapsed < requestRebuildDebounce {
-			if p.debounceScheduled.CompareAndSwap(false, true) {
-				wait := requestRebuildDebounce - elapsed
-				time.AfterFunc(wait, func() {
-					p.debounceScheduled.Store(false)
-					if !p.closed.IsSet() {
-						p.tickleWriter()
-					}
-				})
-			}
-			return
-		}
+	if p.shouldDebounceRequestUpdate() {
+		return
 	}
 	p.updateRequestsWithReason(p.needRequestUpdate)
 }
@@ -445,7 +368,7 @@ func (t *Torrent) cacheNextRequestIndexesForReuse(slice []RequestIndex) {
 // Whether we should allow sending not interested ("losing interest") to the peer. I noticed
 // qBitTorrent seems to punish us for sending not interested when we're streaming and don't
 // currently need anything.
-func (p *Peer) allowSendNotInterested() bool {
+func (p *PeerConn) allowSendNotInterested() bool {
 	// Except for caching, we're not likely to lose pieces very soon.
 	if p.t.haveAllPieces() {
 		return true
@@ -462,9 +385,9 @@ func (p *Peer) allowSendNotInterested() bool {
 // some piece order randomization within the preferred state calculated earlier in next. Cancels are
 // not done here, those are handled synchronously. We only track pending cancel acknowledgements.
 func (p *PeerConn) applyRequestState(next desiredRequestState) {
-	current := &p.requestState
+	current := p.requestIndexes()
 	// Make interest sticky
-	if !next.Interested && p.requestState.Interested {
+	if !next.Interested && p.wireState.Interested() {
 		if !p.allowSendNotInterested() {
 			next.Interested = true
 		}
@@ -551,9 +474,7 @@ func (p *PeerConn) applyRequestState(next desiredRequestState) {
 			}
 			t.cancelRequest(req)
 		}
-		var reqMore bool
-		var reqErr error
-		reqMore, reqErr = p.request(req)
+		reqMore, reqErr := p.request(req)
 		if reqErr != nil {
 			break
 		}

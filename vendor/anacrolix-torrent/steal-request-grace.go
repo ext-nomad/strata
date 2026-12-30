@@ -115,3 +115,34 @@ const urgentHorizon = 2 * time.Second
 func requestIsUrgent(deadlineMs int64, now time.Time) bool {
 	return deadlineMs != 0 && deadlineMs <= now.Add(urgentHorizon).UnixMilli()
 }
+
+func (c *PeerConn) setStealGraceTimer(delay time.Duration) {
+	if delay < time.Millisecond {
+		delay = time.Millisecond
+	}
+	if c.stealGraceTimer == nil {
+		c.stealGraceTimer = time.AfterFunc(delay, c.stealGraceTimerFunc)
+	} else {
+		c.stealGraceTimer.Reset(delay)
+	}
+}
+
+func (c *PeerConn) stopStealGraceTimer() {
+	if c.stealGraceTimer != nil {
+		c.stealGraceTimer.Stop()
+	}
+}
+
+func (c *PeerConn) stealGraceTimerFunc() {
+	l := c.locker()
+	l.Lock()
+	defer l.Unlock()
+	if c.closed.IsSet() || c.t == nil || c.t.closed.IsSet() {
+		return
+	}
+	reqs := c.requestIndexes()
+	numPending := maxRequests(reqs.Requests.GetCardinality() + reqs.Cancelled.GetCardinality())
+	if numPending < c.nominalMaxRequests() {
+		c.onNeedUpdateRequests("stealGraceElapsed")
+	}
+}

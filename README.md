@@ -37,7 +37,7 @@ internal/stream  Manager (pathState), FileSession, Pump, flightTable, webhooks
    +--> internal/swarm  Embedded BitTorrent engine, thin L2 buffer (20%), AdaptiveShield, blocklists
            |
            v
-        vendor/anacrolix-torrent v1.63.0 (patched via patches/anacrolix-torrent.patch)
+        vendor/anacrolix-torrent v1.66.2 (patched via patches/anacrolix-torrent.patch)
 ```
 
 - Direct-I/O FUSE mount (`FOPEN_DIRECT_IO`, `MaxReadAhead: 0`) bypasses Linux page-cache duplication and reads directly from the embedded cache.
@@ -45,7 +45,7 @@ internal/stream  Manager (pathState), FileSession, Pump, flightTable, webhooks
 - Optional SSD warmup (`warmup.use_disk`) caches the first 64 MB and last 16 MB of each file with a hash-verified tail-proof gate. When SSD warmup is off, L1 pins head and tail edges in memory.
 - Handle promotion (`TierProbe -> TierInferredWarm -> TierInferredSteady`), scanner guards against `ffmpeg`, and pause/backpressure inference work from POSIX read patterns without webhooks. Playback webhooks (`/playback/webhook`, `/plex/webhook`, `/jellyfin/webhook`) speed up confirmation and grace handling.
 - Vendored `anacrolix/torrent` patches add playout-deadline scheduling (preempting paused torrents on shared hashes), adaptive pipelining, request stealing, p95 tail-hedging with a circuit breaker, PEX churn, slow-outlier ejection with sole-source protection, poisoner parole (`PieceParole`) and peer bans (`PeerBan`), interruptible per-torrent rate limiting, and hot-swappable IP blocklists.
-- State lives in SQLite via pure-Go `modernc.org/sqlite` (WAL mode) with zero CGO required for static Linux builds. Explicit HTTP/HTTPS/SOCKS proxy routing runs through `pkg/network.ProxyManager` with LAN/CIDR and `NO_PROXY` bypass. UPnP and BoltDB backends are removed from the vendored BitTorrent tree.
+- State lives in SQLite via pure-Go `modernc.org/sqlite` (WAL mode) with zero CGO required for static Linux builds. Explicit HTTP/HTTPS/SOCKS proxy routing runs through `pkg/network.ProxyManager` with LAN/CIDR and `NO_PROXY` bypass. UPnP, WebTorrent/WebRTC, and BoltDB backends are removed from the vendored BitTorrent tree.
 
 See [docs/architecture.md](docs/architecture.md) for package layering, lock ordering, USMA budget math, patch details, and shutdown order.
 
@@ -110,7 +110,7 @@ Keep `:rshared` propagation on the virtual mount bind so the host and media serv
 
 Requirements:
 
-- Go 1.26 or newer
+- Go 1.26.12 or newer
 - `fuse3` (`fusermount3`) on the target Linux host at runtime (no C compiler or `fuse3` headers are needed to build)
 
 ```bash
@@ -207,6 +207,6 @@ Helper tools in `cmd/`:
 
 Strata is licensed under the [GNU General Public License v3.0](LICENSE.md). Third-party licenses and upstream origins are listed in [NOTICE](NOTICE).
 
-- [anacrolix/torrent](https://github.com/anacrolix/torrent) (MPL-2.0): BitTorrent engine base (`v1.63.0`, vendored under `vendor/anacrolix-torrent` with `patches/anacrolix-torrent.patch`)
+- [anacrolix/torrent](https://github.com/anacrolix/torrent) (MPL-2.0): BitTorrent engine base (`v1.66.2`, vendored under `vendor/anacrolix-torrent` with `patches/anacrolix-torrent.patch`)
 - [hanwen/go-fuse](https://github.com/hanwen/go-fuse): Go FUSE3 bindings
 - Upstream roots in [GoStream/Tiramisu](https://github.com/MrRobotoGit/tiramisu) and [YouROK/TorrServer](https://github.com/YouROK/TorrServer) (GPL-3.0)

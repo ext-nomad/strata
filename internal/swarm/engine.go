@@ -270,8 +270,9 @@ func (e *Engine) Start() error {
 	e.clientConfig.DisableUTP = cfg.DisableUTP
 	e.clientConfig.NoDHT = cfg.DisableDHT
 	e.clientConfig.DisablePEX = cfg.DisablePEX
+	e.clientConfig.NoDefaultPortForwarding = true
 	e.clientConfig.DisableTrackers = e.transport.DisableTrackers
-	e.clientConfig.DisableWebtorrent = e.transport.DisableWebtorrent
+	e.clientConfig.DisableWebtorrent = true
 	e.clientConfig.DisableWebseeds = e.transport.DisableWebseeds
 	if e.transport.AcceptPeerConnections != nil {
 		e.clientConfig.AcceptPeerConnections = *e.transport.AcceptPeerConnections

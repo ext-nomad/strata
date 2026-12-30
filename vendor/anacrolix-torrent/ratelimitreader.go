@@ -32,19 +32,19 @@ type rateLimitedReader struct {
 	done <-chan struct{}
 }
 
-func (me rateLimitedReader) sleepDelay(d time.Duration) bool {
-	if d <= rateLimitSleepQuantum && me.done == nil {
+func sleepRateDelay(d time.Duration, l *rate.Limiter, done <-chan struct{}) bool {
+	if d <= rateLimitSleepQuantum && done == nil {
 		time.Sleep(d)
 		return true
 	}
 	for d > 0 {
-		if me.l.Limit() == rate.Inf {
+		if l.Limit() == rate.Inf {
 			return false
 		}
 		step := min(d, rateLimitSleepQuantum)
 		timer := time.NewTimer(step)
 		select {
-		case <-me.done:
+		case <-done:
 			if !timer.Stop() {
 				select {
 				case <-timer.C:
@@ -89,7 +89,7 @@ func (me rateLimitedReader) Read(b []byte) (n int, err error) {
 			panicif.False(r.OK())
 		}
 		if d := r.Delay(); d > 0 {
-			if !me.sleepDelay(d) {
+			if !sleepRateDelay(d, me.l, me.done) {
 				break
 			}
 		}

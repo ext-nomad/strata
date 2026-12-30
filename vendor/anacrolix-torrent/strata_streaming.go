@@ -10,10 +10,10 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anacrolix/log"
-	"golang.org/x/time/rate"
 
 	pp "github.com/anacrolix/torrent/peer_protocol"
 	utHolepunch "github.com/anacrolix/torrent/peer_protocol/ut-holepunch"
@@ -21,6 +21,118 @@ import (
 	trHttp "github.com/anacrolix/torrent/tracker/http"
 	typedRoaring "github.com/anacrolix/torrent/typed-roaring"
 )
+
+type torrentStrataState struct {
+	// swarmStartedAt records when streaming deadlines or elevated piece priorities were first set,
+	// used to calculate the swarm cold-start grace period.
+	swarmStartedAt time.Time
+
+	// churnCooldown tracks IPs recently dropped by churnIfUseless (lacked urgent pieces), keyed by IP.
+	churnCooldown map[string]churnCooldownEntry
+
+	// unregisteredTrackers caches per-torrent "Torrent not registered" rejections without penalizing
+	// the tracker for other torrents. Guarded by t.cl.announceCooldownMu.
+	unregisteredTrackers map[string]time.Time
+
+	// holepunchNoSupport caches targets that reported ut_holepunch NoSupport.
+	// Guarded by t.cl.lock().
+	holepunchNoSupport map[netip.AddrPort]time.Time
+
+	// chunkLatencySamples tracks rolling response-time samples per chunk size, used to compute
+	// a p95 threshold for tail-hedging urgent pieces (see chunkP95/recordLatency).
+	chunkLatencyMu      sync.Mutex
+	chunkLatencySamples map[int64]*latencyRing
+
+	// hedgedRequests tracks which in-flight RequestIndexes have already been hedged once.
+	hedgedRequests map[RequestIndex]hedgedRequest
+
+	hedgeWatchdogRunning   atomic.Bool
+	hedgeCircuitOpen       atomic.Bool
+	hedgeCircuitResetTimer *time.Timer
+	hedgeGraceUntil        time.Time
+	hasDeadlineFirstPiece  bool
+	lastDeadlineFirstPiece int
+	hedgeWindowStart       atomic.Int64
+	hedgeWindowCount       atomic.Int64
+	hedgeTriggerCount      atomic.Int64
+	requestsStolenCount    atomic.Int64
+
+	swarmBrakingActive  atomic.Bool
+	swarmBrakingEndedAt atomic.Int64 // UnixNano when braking last transitioned true -> false
+
+	peerEjectCount    atomic.Int64
+	peerChurnCount    atomic.Int64
+	peerChurnCountUTP atomic.Int64
+
+	lastPeerEwmaSampleAt time.Time
+	lastPeerEjectCheckAt time.Time
+	lastStuckCheckAt     time.Time
+	lastDeadPeerCheckAt  time.Time
+
+	// pieceDeadlines holds the playout deadline per piece as Unix milliseconds (0 = none).
+	pieceDeadlines map[int]int64
+
+	// parolePieces tracks pieces currently isolated to a single peer after repeated multi-dirtier hash failures.
+	parolePieces map[pieceIndex]struct{}
+}
+
+const requestRebuildDebounce = 5 * time.Millisecond
+
+func (p *PeerConn) shouldDebounceRequestUpdate() bool {
+	if !p.requestIndexes().Requests.IsEmpty() && !p.lastRequestUpdate.IsZero() {
+		if elapsed := time.Since(p.lastRequestUpdate); elapsed < requestRebuildDebounce {
+			if p.debounceScheduled.CompareAndSwap(false, true) {
+				wait := requestRebuildDebounce - elapsed
+				time.AfterFunc(wait, func() {
+					p.debounceScheduled.Store(false)
+					if !p.closed.IsSet() {
+						p.tickleWriter()
+					}
+				})
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func (p *desiredPeerRequests) chunkRank(piece pieceIndex, r RequestIndex) uint64 {
+	if cur, ok := p.readerCursors[piece]; ok && r < cur {
+		return 1<<32 + uint64(r)
+	}
+	return uint64(r)
+}
+
+func (t *Torrent) readerCursors() map[pieceIndex]RequestIndex {
+	if len(t.readers) == 0 || !t.haveInfo() {
+		return nil
+	}
+	m := make(map[pieceIndex]RequestIndex, len(t.readers))
+	for r := range t.readers {
+		abs := r.offset + r.getPos()
+		if abs < 0 || abs >= t.length() {
+			continue
+		}
+		req, ok := t.offsetRequest(abs)
+		if !ok {
+			continue
+		}
+		ri := t.requestIndexFromRequest(req)
+		piece := pieceIndex(req.Index)
+		if cur, ok := m[piece]; !ok || ri < cur {
+			m[piece] = ri
+		}
+	}
+	return m
+}
+
+func (t *Torrent) isChurnCooledDownLocked(addr PeerRemoteAddr) bool {
+	if !t.cl.config.AggressivePeerManagement || len(t.churnCooldown) == 0 {
+		return false
+	}
+	entry, ok := t.churnCooldown[churnCooldownKey(addr)]
+	return ok && time.Now().Before(entry.until)
+}
 
 func churnCooldownDuration(strikes int) time.Duration {
 	const (
@@ -271,7 +383,7 @@ func (t *Torrent) setStreamDeadlines(firstPiece, numPieces int, first time.Time,
 				if !t._pendingPieces.Contains(pi) || !c.peerHasPiece(pi) {
 					continue
 				}
-				if c.requestState.Interested && c.peerChoking && !c.peerAllowedFast.Contains(pi) {
+				if c.wireState != nil && c.wireState.Interested() && c.wireState.PeerChoking() && !c.wireState.PeerAllowedFast().Contains(pi) {
 					continue
 				}
 				c.onNeedUpdateRequests("Torrent.SetStreamDeadlines")
@@ -280,8 +392,8 @@ func (t *Torrent) setStreamDeadlines(firstPiece, numPieces int, first time.Time,
 		}
 		for _, ws := range t.webSeeds {
 			for _, pi := range changedPieces {
-				if t._pendingPieces.Contains(pi) && ws.peer.peerHasPiece(pi) {
-					ws.peer.onNeedUpdateRequests("Torrent.SetStreamDeadlines")
+				if t._pendingPieces.Contains(pi) && ws.hasPiece(pi) {
+					ws.onNeedUpdateRequests("Torrent.SetStreamDeadlines")
 					break
 				}
 			}
@@ -315,8 +427,8 @@ func (t *Torrent) ClearStreamDeadlinesRange(firstPiece, numPieces int) {
 }
 
 func (t *Torrent) PieceDeadlineCount() int {
-	t.cl.rLock()
-	defer t.cl.rUnlock()
+	t.rLockDomain()
+	defer t.rUnlockDomain()
 	return len(t.pieceDeadlines)
 }
 
@@ -329,10 +441,6 @@ func (t *Torrent) SetSwarmBraking(active bool) {
 
 func (t *Torrent) IsSwarmBraking() bool {
 	return t.swarmBrakingActive.Load()
-}
-
-func (t *Torrent) DownloadRateLimiter() *rate.Limiter {
-	return t.downloadRateLimiter
 }
 
 func (t *Torrent) SetPiecePriorities(priorities map[int]PiecePriority) {
@@ -361,7 +469,7 @@ func (t *Torrent) SetPiecePriorities(priorities map[int]PiecePriority) {
 			cn.onNeedUpdateRequests("Torrent.SetPiecePriorities")
 		}
 		for _, ws := range t.webSeeds {
-			ws.peer.onNeedUpdateRequests("Torrent.SetPiecePriorities")
+			ws.onNeedUpdateRequests("Torrent.SetPiecePriorities")
 		}
 	}
 	if hasUrgent {
@@ -440,6 +548,18 @@ func (t *Torrent) AvailableRange(off, max int64, responsive bool) (avail int64) 
 	return
 }
 
+func (p Piece) DiscardPartial() {
+	if p.t.closed.IsSet() {
+		return
+	}
+	p.t.cl.lock()
+	defer p.t.cl.unlock()
+	if p.t.closed.IsSet() {
+		return
+	}
+	p.t.discardPiecePartial(p.Index())
+}
+
 func (t *Torrent) discardPiecePartial(piece pieceIndex) {
 	if !t.haveInfo() || piece < 0 || int(piece) >= t.numPieces() {
 		return
@@ -447,8 +567,8 @@ func (t *Torrent) discardPiecePartial(piece pieceIndex) {
 	p := t.piece(piece)
 	t.piecesQueuedForHash.Remove(piece)
 	t.cancelRequestsForPiece(piece)
-	for p.state().atomicPendingWrites.Load() != 0 || p.state().check != pieceCheckIdle {
-		if p.state().atomicPendingWrites.Load() != 0 {
+	for p.pendingWritesCount() != 0 || p.state().check != pieceCheckIdle {
+		if p.pendingWritesCount() != 0 {
 			t.cl.unlock()
 			p.waitNoPendingWrites()
 			t.cl.lock()
@@ -464,9 +584,7 @@ func (t *Torrent) discardPiecePartial(piece pieceIndex) {
 	t.clearPieceTouchers(piece)
 	p.state().failedHashCount = 0
 	t.clearParoleLocked(piece)
-	for ri := t.pieceRequestIndexBegin(piece); ri < t.pieceRequestIndexBegin(piece+1); ri++ {
-		t.smartBanCache.ForgetBlock(ri)
-	}
+	t.smartBanCache.ForgetBlockSeq(iterRange(t.pieceRequestIndexBegin(piece), t.pieceRequestIndexBegin(piece+1)))
 	t.pendAllChunkSpecs(piece)
 	t.updatePieceCompletion(piece)
 	t.deferPublishPieceStateChange(piece)
@@ -851,7 +969,9 @@ func (t *Torrent) recordHolepunchErrorLocked(sender *PeerConn, addrPort netip.Ad
 		sender.holepunchCooldown[addrPort] = now.Add(holepunchRelayCooldown)
 		switch errCode {
 		case utHolepunch.NotConnected, utHolepunch.NoSuchPeer, utHolepunch.NoSelf:
-			delete(sender.pex.remoteLiveConns, addrPort)
+			if sender.wireState != nil {
+				sender.wireState.ForgetPeerPexLiveConn(addrPort)
+			}
 		}
 	}
 	if errCode == utHolepunch.NoSupport {
@@ -886,10 +1006,10 @@ func (t *Torrent) trySendHolepunchRendezvousLocked(addrPort netip.AddrPort, now 
 	}
 	var candidates []relayCandidate
 	for pc := range t.conns {
-		if !pc.supportsExtension(utHolepunch.ExtensionName) || !pc.supportsExtension(pp.ExtensionNamePex) {
+		if pc.wireState == nil || !pc.supportsExtension(utHolepunch.ExtensionName) || !pc.supportsExtension(pp.ExtensionNamePex) {
 			continue
 		}
-		flags, ok := pc.pex.remoteLiveConns[addrPort]
+		flags, ok := pc.wireState.PeerPexLiveConn(addrPort)
 		if !ok {
 			continue
 		}
@@ -900,7 +1020,7 @@ func (t *Torrent) trySendHolepunchRendezvousLocked(addrPort netip.AddrPort, now 
 			delete(pc.holepunchCooldown, addrPort)
 		}
 		priority := 0
-		if flags.Ok && flags.Value.Get(pp.PexHolepunchSupport) {
+		if flags.Get(pp.PexHolepunchSupport) {
 			priority += 2
 		}
 		if pc.utp() {
@@ -922,8 +1042,13 @@ func (t *Torrent) trySendHolepunchRendezvousLocked(addrPort netip.AddrPort, now 
 		return candidates[i].addr < candidates[j].addr
 	})
 	limit := min(len(candidates), holepunchMaxRelaysPerTarget)
+	sent := 0
 	for _, cand := range candidates[:limit] {
 		pc := cand.pc
+		if !pc.wireState.SentRendezvous(addrPort) {
+			torrent.Add("holepunch rendezvous skipped for relay awaiting too many replies", 1)
+			continue
+		}
 		if pc.holepunchCooldown == nil {
 			pc.holepunchCooldown = make(map[netip.AddrPort]time.Time)
 		}
@@ -931,6 +1056,10 @@ func (t *Torrent) trySendHolepunchRendezvousLocked(addrPort netip.AddrPort, now 
 		pc.holepunchCooldown[addrPort] = now.Add(holepunchRelayCooldown)
 		t.logger.Levelf(log.Debug, "sent ut_holepunch rendezvous message to %v for %v", pc, addrPort)
 		sendUtHolepunchMsg(pc, utHolepunch.Rendezvous, addrPort, 0)
+		sent++
+	}
+	if sent == 0 {
+		return errors.New("no eligible relays")
 	}
 	return nil
 }

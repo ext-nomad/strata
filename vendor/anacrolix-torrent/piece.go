@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"iter"
 	"sync/atomic"
-	"time"
 	"unique"
 	"weak"
 
@@ -25,7 +24,6 @@ import (
 type pieceVerifyCount = int64
 
 type pieceState struct {
-	cachedStorage storage.Piece
 	// The piece's v2 hash. Nil if not yet known or the info is not V2 compatible. A pointer rather
 	// than an inline array to keep Piece small; only v2 pieces pay for the allocation.
 	hashV2 *[32]byte
@@ -66,15 +64,12 @@ type pieceState struct {
 	// reclaimed once no write is in flight and no waiter is parked: writers and waiters keep a strong
 	// reference for the duration they care about, so the GC only collects it when it's genuinely idle.
 	pendingWrites atomic.Pointer[weak.Pointer[piecePendingWrites]]
-	atomicPendingWrites atomic.Int32
 
 	// Connections that have written data to this piece since its last check.
 	// This can include connections that have closed.
-	dirtiers map[*Peer]struct{}
+	dirtiers map[chunkProvider]struct{}
 
-	failedHashCount int32
-	parolePeer      *PeerConn
-	paroleSince     time.Time
+	pieceParoleState
 }
 
 // Fields are ordered for compactness rather than logical grouping: see the layout asserted by
@@ -87,7 +82,6 @@ type Piece struct {
 // Outstanding writes to a Piece and a way to wait for them to drain. Allocated on demand so Pieces
 // that are never written don't carry the cost.
 type piecePendingWrites struct {
-	piece      Piece
 	count      atomic.Int64
 	noneRemain chansync.BroadcastCond
 }
@@ -126,17 +120,26 @@ func (p Piece) beginFile() int {
 // endFile is the index one past the last file this piece overlaps. It's derived rather than stored:
 // this piece's end offset is the next piece's begin offset, so the next piece's first file is also
 // this piece's last file, unless the boundary falls exactly on a file boundary (in which case this
-// piece ends at the previous file).
+// piece ends at the previous file). Empty files starting at or after this piece's end offset are
+// not part of it: pieceFirstFileIndex skips them, so they can sit before the next piece's first
+// file, or after the last piece.
 func (p Piece) endFile() int {
 	t := p.t
-	if int(p.index) == len(t.pieces)-1 {
-		return len(*t.files)
+	end := len(*t.files)
+	if int(p.index) != len(t.pieces)-1 {
+		end = t.piece(int(p.index) + 1).beginFile()
+		if (*t.files)[end].offset < p.torrentEndOffset() {
+			end++
+		}
 	}
-	nextBegin := t.piece(int(p.index) + 1).beginFile()
-	if (*t.files)[nextBegin].offset < p.torrentEndOffset() {
-		return nextBegin + 1
+	for end > p.beginFile()+1 {
+		f := (*t.files)[end-1]
+		if f.offset < p.torrentEndOffset() {
+			break
+		}
+		end--
 	}
-	return nextBegin
+	return end
 }
 
 func (p Piece) String() string {
@@ -148,9 +151,6 @@ func (p Piece) Info() metainfo.Piece {
 }
 
 func (p Piece) Storage() storage.Piece {
-	if s := p.state().cachedStorage; s.PieceImpl != nil {
-		return s
-	}
 	var pieceHash g.Option[[]byte]
 	if h := p.v1HashBytes(); h != nil {
 		pieceHash.Set(h)
@@ -216,18 +216,15 @@ func (p Piece) loadPendingWrites() *piecePendingWrites {
 func (p Piece) incrementPendingWrites() *piecePendingWrites {
 	pw := p.loadPendingWrites()
 	if pw == nil {
-		pw = &piecePendingWrites{piece: p}
+		pw = &piecePendingWrites{}
 		wp := weak.Make(pw)
 		p.state().pendingWrites.Store(&wp)
 	}
 	pw.count.Add(1)
-	p.state().atomicPendingWrites.Add(1)
 	return pw
 }
 
 func (pw *piecePendingWrites) decrementPendingWrites() {
-	apw := pw.piece.state().atomicPendingWrites.Add(-1)
-	panicif.LessThan(apw, 0)
 	n := pw.count.Add(-1)
 	panicif.LessThan(n, 0)
 	if n == 0 {
@@ -244,9 +241,6 @@ func (p Piece) pendingWritesCount() int64 {
 }
 
 func (p Piece) waitNoPendingWrites() {
-	if p.state().atomicPendingWrites.Load() == 0 {
-		return
-	}
 	// Holding the strong reference for the duration of the wait keeps the struct alive, so any write
 	// that starts while we wait reuses this same struct (and its count) rather than allocating a
 	// fresh one we wouldn't be watching.
@@ -281,15 +275,18 @@ func (p Piece) iterCleanChunks(it *roaring.IntIterator) iter.Seq[chunkIndexType]
 		for next := begin; next < end; next++ {
 			if !it.HasNext() || it.Next() != next {
 				if !yield(chunkIndexType(next - begin)) {
-					return
+					break
 				}
 			}
 		}
+		// Release the interior pointer to p.t.dirtyChunks.Bitmap so a reused iterator (such as
+		// Client.roaringIntIterator) doesn't keep a dropped Torrent alive.
+		*it = roaring.IntIterator{}
 	}
 }
 
 func (p Piece) firstCleanChunk() (_ g.Option[chunkIndexType]) {
-	for some := range p.iterCleanChunks(&p.t.cl.roaringIntIterator) {
+	for some := range p.iterCleanChunks(p.t.roaringIntIterator()) {
 		return g.Some(some)
 	}
 	return
@@ -355,11 +352,12 @@ func (p Piece) VerifyDataContext(ctx context.Context) error {
 	}
 	//log.Printf("target: %d", target)
 	for {
-		locker.RLock()
+		// Hashing finishes in domain mode, so the Client read lock isn't enough here.
+		p.t.rLockDomain()
 		done := p.state().numVerifies >= target
 		//log.Printf("got %d verifies", p.state().numVerifies)
 		numVerifiesChanged := p.state().numVerifiesCond.Signaled()
-		locker.RUnlock()
+		p.t.rUnlockDomain()
 		if done {
 			//log.Print("done")
 			return nil
@@ -384,18 +382,6 @@ func (p Piece) torrentBeginOffset() int64 {
 
 func (p Piece) torrentEndOffset() int64 {
 	return p.torrentBeginOffset() + int64(p.t.usualPieceSize())
-}
-
-func (p Piece) DiscardPartial() {
-	if p.t.closed.IsSet() {
-		return
-	}
-	p.t.cl.lock()
-	defer p.t.cl.unlock()
-	if p.t.closed.IsSet() {
-		return
-	}
-	p.t.discardPiecePartial(p.Index())
 }
 
 func (p Piece) SetPriority(prio PiecePriority) {
@@ -551,11 +537,15 @@ func (p Piece) obtainHashV2() (hash [32]byte, err error) {
 		hash = p.mustGetOnlyFile().piecesRoot.Unwrap()
 		return
 	}
-	storage := p.Storage()
-	if c := storage.Completion(); c.Ok && !c.Complete {
+	// The hash goes to peers, so only derive it from data we'd also serve them in blocks. Storage
+	// for a piece we don't have, including one of unknown completion, can hold anything that was
+	// already at the file's path, and nothing has checked it. Check before touching storage: it
+	// isn't open with DeferStorageOpen, and some storage asserts completion is known.
+	if !p.t.pieceComplete(p.Index()) {
 		err = errors.New("piece incomplete")
 		return
 	}
+	storage := p.Storage()
 
 	h := merkle.NewHash()
 	if _, err = storage.WriteTo(h); err != nil {

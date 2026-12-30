@@ -8,7 +8,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}" || exit 1
 
 ANACROLIX_REPO="${ANACROLIX_REPO:-https://github.com/anacrolix/torrent.git}"
-ANACROLIX_VERSION="${ANACROLIX_VERSION:-v1.63.0}"
+ANACROLIX_VERSION="${ANACROLIX_VERSION:-v1.66.2}"
 TMP_BASE="${TMPDIR:-/tmp}"
 ANACROLIX_CACHE_DIR="${TMP_BASE%/}/anacrolix-torrent-${ANACROLIX_VERSION}"
 
@@ -19,7 +19,13 @@ fail() {
     FAIL=1
 }
 
-if [ ! -f "${ANACROLIX_CACHE_DIR}/go.mod" ]; then
+cache_is_valid() {
+    [ -f "$1/go.mod" ] &&
+        git -C "$1" rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
+        [ -z "$(git -C "$1" status --porcelain 2>/dev/null)" ]
+}
+
+if ! cache_is_valid "${ANACROLIX_CACHE_DIR}"; then
     rm -rf "${ANACROLIX_CACHE_DIR}"
     echo "  cloning anacrolix/torrent ${ANACROLIX_VERSION}..."
     git clone --quiet --depth 1 --branch "${ANACROLIX_VERSION}" \

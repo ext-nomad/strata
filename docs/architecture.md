@@ -1,6 +1,6 @@
 # Strata Architecture
 
-Strata is a single-process FUSE3 server written in Go (`go 1.26.0`) with an embedded BitTorrent streaming engine built on a vendored, patched `anacrolix/torrent` (`v1.63.0`, `./vendor/anacrolix-torrent`), for Jellyfin, Plex, Emby, and local video players.
+Strata is a single-process FUSE3 server written in Go (`go 1.26.12`) with an embedded BitTorrent streaming engine built on a vendored, patched `anacrolix/torrent` (`v1.66.2`, `./vendor/anacrolix-torrent`), for Jellyfin, Plex, Emby, and local video players.
 
 ```text
 Player (Jellyfin / Plex / Emby)
@@ -15,7 +15,7 @@ internal/stream (Manager[pathState], FileSession, Pump, flightTable, Registry, W
 internal/cache (Store, RAM, WarmStore)      internal/swarm (Engine, L2 buffer 20%, AdaptiveShield, PeerBans, BlockListManager)
                                                |
                                                v
-                                            vendor/anacrolix-torrent v1.63.0 (P2P)
+                                            vendor/anacrolix-torrent v1.66.2 (P2P)
 ```
 
 `go.work` (`use .`) and `go.work.sum` stay in the repository root so Go resolves modules normally instead of switching automatically to `-mod=vendor` because `vendor/anacrolix-torrent` lives under `vendor/`.
@@ -30,8 +30,8 @@ internal/cache (Store, RAM, WarmStore)      internal/swarm (Engine, L2 buffer 20
 - **Hybrid 80/20 USMA memory profile:** L2 acts as a thin piece-assembly buffer (~20% of RAM budget, `128-256 MB`, floor `96 MB`). L1 (`cache.RAM`) holds ~80% (`384 MB` at 512 MB, `816 MB` at 1024 MB) for playhead lead, rewind window, and L1 edge-pinning without double-pinning pieces.
 - **Inferred playback and pause baseline:** Handle promotion (`TierProbe -> TierInferredWarm -> TierInferredSteady`) and pause/backpressure detection run from POSIX read patterns (serialized under per-handle `promoMu` and applied via `Manager.OnHandlePromoted`). HTTP webhooks speed up promotion to `TierConfirmed` and grace handling.
 - **Optional SSD warmup with L1 fallback:** On-disk head/tail warmup (`WarmStore`: Head 64 MB / Tail 16 MB with `.cov` tail-proof gate) speeds up cold starts and metadata probes. When `warmup.use_disk` is false, `cache.RAM` pins head/tail edges (up to 16 MB per edge) in L1 and clears them on `DeletePlayhead` / `EvictPath`.
-- **Vendored `anacrolix/torrent` patches:** Deadline-driven scheduling, tail-hedging, request stealing, peer churn/ejection, `PieceParole` poisoner isolation, interruptible per-torrent rate limiting, `PeerBan` peer bans, and hot-swappable IP blocklists live in `patches/anacrolix-torrent.patch`, checked byte-for-byte against upstream `v1.63.0`.
-- **No UPnP or BoltDB:** UPnP port forwarding and BoltDB storage backends are excluded from the vendored BitTorrent tree in favor of explicit network/proxy config and RAM-only L2 caching.
+- **Vendored `anacrolix/torrent` patches:** Deadline-driven scheduling, tail-hedging, request stealing, peer churn/ejection, `PieceParole` poisoner isolation, interruptible per-torrent rate limiting, `PeerBan` peer bans, and hot-swappable IP blocklists live in `patches/anacrolix-torrent.patch`, checked byte-for-byte against upstream `v1.66.2`.
+- **No UPnP, WebTorrent, or BoltDB:** UPnP port forwarding, WebTorrent/WebRTC, and BoltDB storage backends are excluded from the vendored BitTorrent tree in favor of explicit network/proxy config and RAM-only L2 caching.
 - **DI and shared wiring:** Core packages avoid mutable package-level globals, `init()` side effects, production test seams, and reverse imports on `internal/catalog/*`, `internal/services/*`, `internal/monitor/*`, or `cmd/*`. Shared core wiring lives in `internal/wiring` and is used by both `cmd/strata/main.go` and `test/e2e/env.go`.
 
 ## 2. Package Layers and Dependency Graph (DAG)
@@ -103,9 +103,9 @@ Outer subsystems (`internal/catalog/*`, `internal/services`, `internal/monitor/{
 - **L2 piece cache (`internal/swarm`):** Thin RAM-only piece assembly buffer (`maxRewind = 1 * pieceLength`, no duplicate `fileBEBounds` pinning). Priority triggers run asynchronously via `prioTrigger` to avoid `Client.lock()` self-deadlocks; `OpenTorrent` closes superseded caches asynchronously to prevent AB-BA deadlocks; `l2Piece` closes the `Release()`/`WriteAt()`/`MarkComplete()` race using `writeSeq` + `memPiece.ReleaseWithStatus()` and conditional `DiscardPartial()`.
 - **Grace and teardown safety (`internal/stream`):** `graceEntry.paused` (`pauseAndStop` / `resumeTimer`) and `Pump.MarkRetiring()` / `FinishTeardown()` keep `expireGrace`, `ForceStop`, and `Manager.Close` from racing on `teardownDone` or tearing down a live or re-attached pump. `Pump.restart()` recreates `StreamReader` when `p.reader == nil`.
 
-## 5. Vendored `anacrolix/torrent` (`v1.63.0`) and Patch Tooling
+## 5. Vendored `anacrolix/torrent` (`v1.66.2`) and Patch Tooling
 
-`vendor/anacrolix-torrent` is a trimmed upstream tree (`v1.63.0`, 35 reachable packages). Unused upstream packages (`fs`, `analysis`, `storage/possum`, `storage/sqlite`, `storage/disabled`, `tracker/*/server`, `util/dirwatch`, UPnP `portfwd.go`, BoltDB backends) are excluded. Strata changes are kept in `patches/anacrolix-torrent.patch` (28 files).
+`vendor/anacrolix-torrent` is a trimmed upstream tree (`v1.66.2`, 35 reachable packages). Unused upstream packages (`fs`, `analysis`, `storage/possum`, `storage/sqlite`, `storage/disabled`, `tracker/*/server`, `util/dirwatch`, UPnP `portfwd.go`, WebTorrent/WebRTC, BoltDB backends) are excluded. Strata changes are kept in `patches/anacrolix-torrent.patch` (33 files, with Strata state and helpers isolated in `strata_*.go` files and minimal hooks in upstream files).
 
 ### Custom mechanics in `patches/anacrolix-torrent.patch`
 
@@ -118,15 +118,15 @@ Outer subsystems (`internal/catalog/*`, `internal/services`, `internal/monitor/{
   - `OutlierEject` (`maybeEjectOutlierPeer`): drops chronic slow outliers relative to swarm median EWMA while protecting sole-source peers (`peerIsSolePieceSource`) and marking `probed: true` on eject.
   - `PieceParole` (`strata_parole.go`): isolates suspected poisoners on failing pieces and wakes peers cleanly on parole reset (`activeParolePeerLocked`). This runs independently of `internal/swarm`'s `AdaptiveShield`, which governs `FAST`/`STRICT` read mode transitions on piece corruption.
   - Per-torrent `SwarmBraking`: atomic flags (`SetSwarmBraking` / `IsSwarmBraking`) pause `TailHedge` and `PeerEject` and filter `brakingTainted` latency samples in `receiveChunkPrologue` while a pump intentionally throttles its swarm.
-- **Interruptible per-torrent rate limiter (`ratelimitreader.go`):** `rateLimitedReader` sleeps in 50 ms quanta and wakes immediately on `done` or switch to `rate.Inf`.
+- **Interruptible rate limiters (`ratelimitreader.go`, `torrent-rate.go`):** `rateLimitedReader` and upstream per-torrent `torrentLimitedReader` (`Torrent.SetRateLimiters`) share `sleepRateDelay`, sleeping in 50 ms quanta and waking immediately on `done` or switch to `rate.Inf`.
 - **Sole-dirtier peer bans (`peer_ban.go`, `torrent.go`, `client.go`):** IP ban set (`bannedIPs`) persisted via `SetOnBan`, with `LoadBans`, `BannedCount`, and `ResetBans`.
 - **Hot-swappable IP blocklist (`client.go`):** Runtime-replaceable `swappableIPBlocklist` shared with DHT (`Client.SetIPBlocklist`) with bounded distinct-IP rejection counters (`maxTrackedBlockedIPs = 65536`).
 - **Reliability fixes:** `Torrent.AvailableRange` roaring-bitmap scan plus `SetNonResponsive`, atomic `reader.pos`, atomic `atomicPendingWrites` with single initialization of `pw.piece`, `Piece.DiscardPartial()` with `smartban.ForgetBlock`, `AnnounceTracked` bound to `t.closedCtx`, `mytimer.Stop()` / locked `When()`, and `Torrent.Drop()` unlock-before-wait.
 
 ### Scripts (`scripts/`)
 
-- `./scripts/make-patches.sh`: regenerates `patches/anacrolix-torrent.patch` deterministically against upstream `v1.63.0`.
-- `./scripts/verify-patch-apply.sh`: applies the patch onto a clean upstream `v1.63.0` clone and checks byte-for-byte equality (`cmp -s`) across every vendored file.
+- `./scripts/make-patches.sh`: regenerates `patches/anacrolix-torrent.patch` deterministically against upstream `v1.66.2`.
+- `./scripts/verify-patch-apply.sh`: applies the patch onto a clean upstream `v1.66.2` clone and checks byte-for-byte equality (`cmp -s`) across every vendored file.
 - `./scripts/bump-anacrolix.sh <NEW_TAG> [--dry-run]`: filters an upstream tag with Strata's vendoring rules, applies the patch (printing `.rej` hunks on conflict), tidies modules, updates script versions, and re-runs verification.
 - `./scripts/verify-chain.sh`: runs `go build`, `go vet`, `golangci-lint` (if installed), `go test -race -count=1 ./...`, standalone vendor build, patch regeneration, and patch apply check.
 - `./scripts/release.sh <VERSION> [--push] [--skip-checks]`: validates clean `main` and `CHANGELOG.md` entry, updates `AppVersion`, runs `verify-chain.sh`, commits, tags, and optionally pushes.

@@ -3,6 +3,8 @@ package torrent
 import (
 	"sync"
 	"sync/atomic"
+
+	"github.com/anacrolix/log"
 )
 
 // clientPeerBans holds per-client explicit IP ban state.
@@ -12,7 +14,7 @@ import (
 // badPeerThreshold is defined at its call site in torrent.go, not here.
 type clientPeerBans struct {
 	bannedIPs sync.Map
-	// onBan, when set, is invoked once per newly banned IP (used by the TorrentDB layer to
+	// onBan, when set, is invoked once per newly banned IP (used by Strata to
 	// persist bans). Set at startup before the client connects; called from a goroutine.
 	onBan atomic.Pointer[func(string)]
 }
@@ -86,4 +88,28 @@ func (cl *Client) ResetBans() {
 		cl.bannedIPs.Delete(k)
 		return true
 	})
+}
+
+func (t *Torrent) recordSoleDirtierBan(pc *PeerConn, piece pieceIndex) {
+	ip := pc.remoteIp()
+	if ip == nil {
+		return
+	}
+	ipStr := ip.String()
+	if _, alreadyBanned := t.cl.bannedIPs.LoadOrStore(ipStr, struct{}{}); !alreadyBanned {
+		t.logger.Levelf(log.Warning,
+			"[PeerBan] evicting peer %v: sole dirtier of piece %v — ban applied",
+			ipStr, piece)
+		t.cl.notifyBan(ipStr)
+	}
+}
+
+func (t *Torrent) recordSmartBan(peer bannableAddr, index pieceIndex) {
+	ipStr := peer.Unmap().String()
+	if _, alreadyBanned := t.cl.bannedIPs.LoadOrStore(ipStr, struct{}{}); !alreadyBanned {
+		t.logger.Levelf(log.Warning,
+			"[PeerBan] smart banned peer %v for piece %v — ban applied",
+			ipStr, index)
+		t.cl.notifyBan(ipStr)
+	}
 }

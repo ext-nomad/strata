@@ -122,7 +122,6 @@ func (r *reader) SetReadaheadFunc(f ReadaheadFunc) {
 
 // How many bytes are available to read. Max is the most we could require.
 func (r *reader) available(off, max int64) (ret int64) {
-	// V1.4.0-Optimization: Use core-level AvailableRange for ultra-fast bitmap scanning
 	return r.t.AvailableRange(off+r.offset, max, r.responsive.Load())
 }
 
@@ -218,10 +217,10 @@ func (r *reader) waitAvailable(
 ) (avail int64, err error) {
 	t := r.t
 	for {
-		t.cl.rLock()
+		t.rLockDomain()
 		avail = r.available(pos, wanted)
 		readerCond := t.piece(int((r.offset + pos) / t.info.PieceLength)).state().readerCond.Signaled()
-		t.cl.rUnlock()
+		t.rUnlockDomain()
 		if avail != 0 {
 			return
 		}
@@ -257,9 +256,6 @@ func (r *reader) torrentOffset(readerPos int64) int64 {
 // for the data (the context is done, the Torrent closed, downloading or networking disabled) is
 // final.
 func (r *reader) readOnceAt(ctx context.Context, b []byte, pos int64) (n int, retryable bool, err error) {
-	if remaining := r.length - pos; int64(len(b)) > remaining {
-		b = b[:remaining]
-	}
 	var avail int64
 	avail, err = r.waitAvailable(ctx, pos, int64(len(b)), n == 0)
 	if avail == 0 || err != nil {

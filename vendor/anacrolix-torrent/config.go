@@ -13,7 +13,6 @@ import (
 	"github.com/anacrolix/log"
 	"github.com/anacrolix/missinggo/v2"
 
-	"github.com/pion/webrtc/v4"
 	"golang.org/x/time/rate"
 
 	"github.com/anacrolix/torrent/iplist"
@@ -111,7 +110,10 @@ type ClientConfig struct {
 	// Defines ListenPacket func to use for the uTP socket (which the DHT server shares). If set,
 	// uTP and DHT run over the returned net.PacketConn.
 	ListenPacket func(network, addr string) (net.PacketConn, error)
-	DisablePEX   bool `long:"disable-pex"`
+	// cfg.NoDefaultPortForwarding aka cfg.DisableUpnp
+	NoDefaultPortForwarding bool
+	UpnpID                  string
+	DisablePEX              bool `long:"disable-pex"`
 
 	// Never send chunks to peers.
 	NoUpload bool `long:"no-upload"`
@@ -159,9 +161,8 @@ type ClientConfig struct {
 	// a fixed 2s of data. On by default; TORRENT_ADAPTIVE_PIPELINE=0 disables it for a
 	// comparison run.
 	AdaptivePipeline bool
-	// AggressivePeerManagement enables warmup-phase PEX churn (client.go) and tail-hedging
-	// (requesting.go) for streaming cold-start latency. Off by default - only TorrentDB
-	// live settings set this; the fork itself defaults to false like any other client.
+	// AggressivePeerManagement enables warmup-phase PEX churn and tail-hedging for streaming
+	// cold-start latency. Off by default; Strata enables this explicitly.
 	AggressivePeerManagement bool
 
 	// User-provided Client peer ID. If not present, one is generated automatically.
@@ -189,6 +190,7 @@ type ClientConfig struct {
 	// Do not send the client version to peers in the extension handshake.
 	// Use a generic user-agent for HTTP requests,
 	// a libtorrent-like peer ID prefix (BEP20),
+	// and an empty UPnP ID.
 	AnonymousMode bool
 
 	IPBlocklist      iplist.Ranger
@@ -295,7 +297,7 @@ type ClientConfig struct {
 
 	// ICEServerList defines a slice describing servers available to be used by
 	// ICE, such as STUN and TURN servers.
-	ICEServerList []webrtc.ICEServer
+	ICEServerList []ICEServer
 
 	// Deprecated. ICEServers does not support server authentication and therefore
 	// it cannot be used with most TURN servers. Use ICEServerList instead.
@@ -326,6 +328,7 @@ func NewDefaultClientConfig() *ClientConfig {
 		HTTPUserAgent:                  version.DefaultHttpUserAgent,
 		ExtendedHandshakeClientVersion: version.DefaultExtendedHandshakeClientVersion,
 		Bep20:                          version.DefaultBep20Prefix,
+		UpnpID:                         version.DefaultUpnpId,
 		NominalDialTimeout:             20 * time.Second,
 		MinDialTimeout:                 3 * time.Second,
 		EstablishedConnsPerTorrent:     50,

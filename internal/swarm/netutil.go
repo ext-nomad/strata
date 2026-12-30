@@ -515,7 +515,7 @@ func normalizeTrackerURL(rawURL string, allowIPv6 bool) (string, bool) {
 	}
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {
-	case "http", "https", "udp", "udp4", "udp6", "ws", "wss":
+	case "http", "https", "udp", "udp4", "udp6":
 	default:
 		return "", false
 	}

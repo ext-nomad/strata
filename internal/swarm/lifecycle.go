@@ -99,6 +99,7 @@ func (e *Engine) AddTorrent(spec *torrent.TorrentSpec, title string) (*Torrent, 
 
 	t := newTorrent(spec, title, e)
 	t.tor = tor
+	tor.SetRateLimiters(t.downloadLimiter, nil)
 	if hasGotInfo(tor) {
 		t.attachCache(tor)
 		t.Stat = TorrentWorking

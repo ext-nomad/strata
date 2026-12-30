@@ -9,13 +9,7 @@ This project includes the third-party components and upstream origins listed bel
 
 - License: Mozilla Public License 2.0 (MPL-2.0)
 - License text: `vendor/anacrolix-torrent/LICENSE`
-- Vendored fork of `github.com/anacrolix/torrent` v1.63.0, patched in-tree via `patches/anacrolix-torrent.patch`.
-
-## vendor/anacrolix-torrent/webtorrent
-
-- License: MIT
-- Copyright (c) 2019 Michiel De Backker
-- License text: `vendor/anacrolix-torrent/webtorrent/LICENSE`
+- Vendored fork of `github.com/anacrolix/torrent` v1.66.2, patched in-tree via `patches/anacrolix-torrent.patch`.
 
 ## internal/monitor/dashboard/ui/static/vendor
 

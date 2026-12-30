@@ -103,3 +103,31 @@ func (w *windowedMin) get(now time.Time) (time.Duration, bool) {
 	}
 	return m, ok
 }
+
+func (cn *PeerConn) strataNominalMaxRequests() maxRequests {
+	var pipeline int64
+	expectingTime := int64(cn.totalExpectingTime())
+	if expectingTime == 0 {
+		pipeline = 16
+	} else {
+		targetLatency := fixedPipelineTarget
+		if cn.t != nil && cn.t.cl.config.AdaptivePipeline {
+			targetLatency = adaptiveTargetLatency(cn.requestLatency.get(time.Now()))
+		}
+		pipeline = cn._chunksReceivedWhileExpecting * int64(targetLatency) / expectingTime
+
+		if pipeline < 2 {
+			pipeline = 2
+		}
+		if pipeline > 150 {
+			pipeline = 150
+		}
+	}
+
+	limit := int64(cn.PeerMaxRequests)
+	if limit > 0 && pipeline > limit {
+		pipeline = limit
+	}
+
+	return maxRequests(pipeline)
+}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
+	"golang.org/x/time/rate"
 
 	"strata/internal/policy"
 )
@@ -39,6 +40,7 @@ type Torrent struct {
 	cache  atomic.Pointer[l2Cache]
 
 	downloadRateLimitKB atomic.Int64
+	downloadLimiter     *rate.Limiter
 	readerControls      map[*StreamReader]ReaderSwarmControl
 	priorityHolders     map[string]struct{}
 	hasRateOverride     bool
@@ -66,13 +68,14 @@ type Torrent struct {
 
 func newTorrent(spec *torrent.TorrentSpec, title string, eng *Engine) *Torrent {
 	t := &Torrent{
-		Title:         title,
-		Spec:          spec,
-		Stat:          TorrentAdded,
-		Timestamp:     time.Now().Unix(),
-		engine:        eng,
-		closed:        make(chan struct{}),
-		lastTimeSpeed: time.Now(),
+		Title:           title,
+		Spec:            spec,
+		Stat:            TorrentAdded,
+		Timestamp:       time.Now().Unix(),
+		engine:          eng,
+		downloadLimiter: rate.NewLimiter(rate.Inf, 64<<10),
+		closed:          make(chan struct{}),
+		lastTimeSpeed:   time.Now(),
 	}
 	timeout := eng.disconnectTimeout()
 	t.expiredTime = time.Now().Add(timeout)
@@ -260,8 +263,8 @@ func (t *Torrent) recomputeControlLocked() {
 		}
 	}
 	t.downloadRateLimitKB.Store(int64(effective))
-	if t.tor != nil {
-		applyRateLimit(t.tor.DownloadRateLimiter(), effective)
+	if t.downloadLimiter != nil {
+		applyRateLimit(t.downloadLimiter, effective)
 	}
 
 	allBraking := t.boundedReaders == 0 && len(t.readerControls) > 0

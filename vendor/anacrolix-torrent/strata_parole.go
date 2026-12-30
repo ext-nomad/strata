@@ -6,6 +6,12 @@ import (
 	"github.com/anacrolix/log"
 )
 
+type pieceParoleState struct {
+	failedHashCount int32
+	parolePeer      *PeerConn
+	paroleSince     time.Time
+}
+
 const paroleStallTimeout = 8 * time.Second
 
 func (t *Torrent) clearParoleLocked(piece pieceIndex) {
@@ -33,7 +39,7 @@ func (t *Torrent) isParolePeerEligibleLocked(pc *PeerConn, piece pieceIndex) boo
 	if !pc.peerHasPiece(piece) {
 		return false
 	}
-	if pc.peerChoking && !pc.peerAllowedFast.Contains(piece) {
+	if pc.wireState == nil || (pc.wireState.PeerChoking() && !pc.wireState.PeerAllowedFast().Contains(piece)) {
 		return false
 	}
 	return true
@@ -57,6 +63,20 @@ func (t *Torrent) activeParolePeerLocked(piece pieceIndex) *PeerConn {
 		return nil
 	}
 	return pc
+}
+
+func (c *PeerConn) allowParoleChunkLocked(ppReq Request) bool {
+	parole := c.t.activeParolePeerLocked(pieceIndex(ppReq.Index))
+	if parole == nil {
+		return true
+	}
+	if parole != c {
+		ChunksReceived.Add("redundant", 1)
+		c.modifyRelevantConnStats(add(1, func(cs *ConnStats) *Count { return &cs.ChunksReadWasted }))
+		return false
+	}
+	c.t.pieces[ppReq.Index].paroleSince = time.Now()
+	return true
 }
 
 func (t *Torrent) assignParolePeerLocked(piece pieceIndex, exclude *PeerConn) {

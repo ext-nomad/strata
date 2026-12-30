@@ -1,11 +1,164 @@
 package torrent
 
 import (
+	"net/netip"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/anacrolix/log"
+
+	pp "github.com/anacrolix/torrent/peer_protocol"
 )
+
+type peerStrataState struct {
+	hedgedRequests                map[RequestIndex]struct{}
+	stealGraceTimer               *time.Timer
+	holepunchCooldown             map[netip.AddrPort]time.Time
+	debounceScheduled             atomic.Bool
+	churnProbeStarted             atomic.Bool
+	stuckRescueCount              int
+	lastStuckPiece                pieceIndex
+	_chunksReceivedWhileExpecting int64
+	requestLatency                windowedMin
+	requestMeanLatency            *expAvgMeasurement
+	ewmaRate                      float64
+	ewmaSeeded                    bool
+	ewmaLastBytes                 int64
+	ewmaLastSampleAt              time.Time
+	ewmaPressureSeen              bool
+}
+
+func (c *PeerConn) hasHedgedRequest(r RequestIndex) bool {
+	_, ok := c.hedgedRequests[r]
+	return ok
+}
+
+func (c *PeerConn) clearHedgedRequest(r RequestIndex) bool {
+	if _, ok := c.hedgedRequests[r]; !ok {
+		return false
+	}
+	delete(c.hedgedRequests, r)
+	if c.t != nil && c.t.hedgedRequests != nil && c.t.hedgedRequests[r].peer == c {
+		delete(c.t.hedgedRequests, r)
+	}
+	return true
+}
+
+func (c *PeerConn) clearAllHedgedRequests() {
+	for r := range c.hedgedRequests {
+		if c.t != nil && c.t.hedgedRequests != nil && c.t.hedgedRequests[r].peer == c {
+			delete(c.t.hedgedRequests, r)
+		}
+		delete(c.hedgedRequests, r)
+	}
+}
+
+func (c *PeerConn) cancelHedgedRequest(r RequestIndex) {
+	if !c.clearHedgedRequest(r) {
+		return
+	}
+	if c.closed.IsSet() || c.wireState == nil {
+		return
+	}
+	req := c.t.requestIndexToRequest(r)
+	c.write(makeCancelMessage(req))
+	if c.wireState.SentHedgedCancel(req) {
+		c.requestIndexes().Cancelled.Add(r)
+	}
+}
+
+func (c *PeerConn) cancelPeerHedgedRequest(r RequestIndex) {
+	if c.t == nil || c.t.hedgedRequests == nil {
+		return
+	}
+	if hr, ok := c.t.hedgedRequests[r]; ok && hr.peer != nil && hr.peer != c {
+		hr.peer.cancelHedgedRequest(r)
+	} else {
+		delete(c.t.hedgedRequests, r)
+	}
+}
+
+func (c *PeerConn) onChokedHedgedRequests() {
+	if !c.fastEnabled() {
+		c.clearAllHedgedRequests()
+		return
+	}
+	if len(c.hedgedRequests) == 0 || c.wireState == nil {
+		return
+	}
+	var toCancel []RequestIndex
+	for r := range c.hedgedRequests {
+		if !c.wireState.PeerAllowedFast().Contains(c.t.pieceIndexOfRequestIndex(r)) {
+			toCancel = append(toCancel, r)
+		}
+	}
+	for _, r := range toCancel {
+		c.cancelHedgedRequest(r)
+	}
+}
+
+func (c *PeerConn) handleHedgedReject(req Request) bool {
+	if c.t == nil || c.wireState == nil {
+		return false
+	}
+	if err := c.t.checkValidReceiveChunk(req); err != nil {
+		return false
+	}
+	r := c.t.requestIndexFromRequest(req)
+	if c.clearHedgedRequest(r) {
+		c.wireState.RecvHedgedReject(req)
+		return true
+	}
+	return false
+}
+
+func (c *PeerConn) onUnintendedChunkReceived(req RequestIndex, ppReq Request) {
+	var hedgedAt time.Time
+	if c.t != nil && c.t.hedgedRequests != nil {
+		if hr, ok := c.t.hedgedRequests[req]; ok && hr.peer == c {
+			hedgedAt = hr.when
+		}
+	}
+	if c.clearHedgedRequest(req) && !hedgedAt.IsZero() && c.t != nil && !c.t.haveChunk(ppReq) {
+		c.t.onHedgeWon(hedgedAt, time.Now())
+	}
+}
+
+func (c *PeerConn) recordReceivedChunkLatency(msg *pp.Message, intended bool, rs requestState, hasRS, isUrgent bool) {
+	if !intended || !hasRS {
+		return
+	}
+	rsPeer := rs.peer.Value()
+	if rsPeer == nil || rsPeer != c {
+		return
+	}
+	t := c.t
+	now := time.Now()
+	d := now.Sub(rs.when)
+	brakingTainted := t.IsSwarmBraking()
+	if !brakingTainted {
+		if endedNano := t.swarmBrakingEndedAt.Load(); endedNano > 0 && rs.when.UnixNano() < endedNano {
+			brakingTainted = true
+		}
+	}
+	if !brakingTainted {
+		c.recordMeanLatency(d)
+		if t.cl.config.AdaptivePipeline {
+			c.requestLatency.add(now, d)
+		}
+		if isUrgent && !t.swarmStartedAt.IsZero() && !t.inHedgeGraceLocked(now) && c._chunksReceivedWhileExpecting > 1 {
+			t.recordLatency(int64(len(msg.Piece)), d)
+		}
+	}
+}
+
+func (t *Torrent) closeStrataState() {
+	if t.hedgeCircuitResetTimer != nil {
+		t.hedgeCircuitResetTimer.Stop()
+		t.hedgeCircuitResetTimer = nil
+	}
+}
 
 // ensureHedgeWatchdog starts the tail-hedge watchdog goroutine if not already running.
 func (t *Torrent) ensureHedgeWatchdog() {
@@ -109,7 +262,7 @@ func (t *Torrent) onHedgeWon(hedgedAt, now time.Time) {
 }
 
 func (t *Torrent) isLivePeerLocked(c *PeerConn, now time.Time) bool {
-	if c == nil || c.closed.IsSet() || c.peerChoking || c.lastUsefulChunkReceived.IsZero() {
+	if c == nil || c.closed.IsSet() || c.wireState == nil || c.wireState.PeerChoking() || c.lastUsefulChunkReceived.IsZero() {
 		return false
 	}
 	return now.Sub(c.lastUsefulChunkReceived) < stuckNowRequestAge || c.uncancelledRequests() == 0
@@ -176,10 +329,11 @@ func (t *Torrent) rescueStuckNowRequests(now time.Time) {
 			if c == holder || !t.isLivePeerLocked(c, now) || !c.peerHasPiece(int(pieceIdx)) {
 				continue
 			}
-			if c.requestState.Requests.Contains(r) || c.requestState.Cancelled.Contains(r) || c.hasHedgedRequest(r) {
+			reqs := c.requestIndexes()
+			if reqs.Requests.Contains(r) || reqs.Cancelled.Contains(r) || c.hasHedgedRequest(r) {
 				continue
 			}
-			inFlight := maxRequests(c.requestState.Requests.GetCardinality() + c.requestState.Cancelled.GetCardinality())
+			inFlight := maxRequests(reqs.Requests.GetCardinality() + reqs.Cancelled.GetCardinality())
 			if inFlight >= c.nominalMaxRequests() {
 				continue
 			}
@@ -448,14 +602,15 @@ func (t *Torrent) fireHedge(r RequestIndex, req Request, currentPeer *PeerConn, 
 	pieceIdx := pieceIndex(req.Index)
 	var candidate *PeerConn
 	for c := range t.conns {
-		if c == currentPeer || c.closed.IsSet() || c.peerChoking || !c.peerHasPiece(int(pieceIdx)) {
+		if c == currentPeer || c.closed.IsSet() || c.wireState == nil || c.wireState.PeerChoking() || !c.peerHasPiece(int(pieceIdx)) {
 			continue
 		}
-		if c.requestState.Requests.Contains(r) || c.requestState.Cancelled.Contains(r) || c.hasHedgedRequest(r) {
+		reqs := c.requestIndexes()
+		if reqs.Requests.Contains(r) || reqs.Cancelled.Contains(r) || c.hasHedgedRequest(r) {
 			continue
 		}
 		if c.PeerMaxRequests > 0 {
-			inFlight := maxRequests(c.requestState.Requests.GetCardinality()+c.requestState.Cancelled.GetCardinality()) + maxRequests(len(c.hedgedRequests))
+			inFlight := maxRequests(reqs.Requests.GetCardinality()+reqs.Cancelled.GetCardinality()) + maxRequests(len(c.hedgedRequests))
 			if inFlight >= c.PeerMaxRequests {
 				continue
 			}
@@ -502,10 +657,7 @@ func (t *Torrent) fireHedge(r RequestIndex, req Request, currentPeer *PeerConn, 
 		candidate.hedgedRequests = make(map[RequestIndex]struct{})
 	}
 	candidate.hedgedRequests[r] = struct{}{}
-	if candidate.validReceiveChunks == nil {
-		candidate.validReceiveChunks = make(map[RequestIndex]int)
-	}
-	candidate.validReceiveChunks[r]++
+	candidate.wireState.ExpectChunk(req)
 	candidate._request(req)
 	t.hedgeTriggerCount.Add(1)
 	t.logger.WithDefaultLevel(log.Warning).Printf("[TailHedge] hash=%s Hedging piece=%d begin=%d to %v (original request exceeded %s)", t.canonicalShortInfohash().HexString(), req.Index, req.Begin, candidate.RemoteAddr, trigger)

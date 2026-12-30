@@ -10,7 +10,7 @@ PATCHES_DIR="${ROOT_DIR}/patches"
 mkdir -p "${PATCHES_DIR}"
 
 ANACROLIX_REPO="${ANACROLIX_REPO:-https://github.com/anacrolix/torrent.git}"
-ANACROLIX_VERSION="${ANACROLIX_VERSION:-v1.63.0}"
+ANACROLIX_VERSION="${ANACROLIX_VERSION:-v1.66.2}"
 TMP_BASE="${TMPDIR:-/tmp}"
 ANACROLIX_CACHE_DIR="${TMP_BASE%/}/anacrolix-torrent-${ANACROLIX_VERSION}"
 
@@ -44,8 +44,14 @@ assert_reproducible() {
     fi
 }
 
+cache_is_valid() {
+    [ -f "$1/go.mod" ] &&
+        git -C "$1" rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
+        [ -z "$(git -C "$1" status --porcelain 2>/dev/null)" ]
+}
+
 echo "=== Generating anacrolix/torrent patch (upstream ${ANACROLIX_VERSION}) ==="
-if [ ! -f "${ANACROLIX_CACHE_DIR}/go.mod" ]; then
+if ! cache_is_valid "${ANACROLIX_CACHE_DIR}"; then
     rm -rf "${ANACROLIX_CACHE_DIR}"
     echo "Cloning anacrolix/torrent ${ANACROLIX_VERSION} into ${ANACROLIX_CACHE_DIR}..."
     git clone --quiet --depth 1 --branch "${ANACROLIX_VERSION}" \
