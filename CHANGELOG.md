@@ -2,6 +2,14 @@
 
 All notable changes to Strata are documented in this file.
 
+## [1.1.3] - 2026-12-30
+
+### Added
+
+- Batch BEP 15 UDP tracker scraping (`internal/swarm.Engine.ScrapeUDP`) with shared UDP socket, quorum early-exit with straggler grace, batching, and 3-minute bounded TTL caching to detect inflated seeder counts and demote dead releases without touching rate-limited private trackers (private-only releases absent from public trackers keep their claimed count).
+- Swarm Liveness Probe (`internal/swarm.Engine.ProbeLiveness`) that reads a bounded prefix (256 KiB, 10s timeout) from candidate releases after metadata resolution, before stub creation.
+- Optional `LivenessProber` and `UDPScraper` capability interfaces in `internal/catalog/providers/swarmclient`, integrated into `TVWorker` and `MovieWorker`: tie-breaking equal scores by scraped seeders, negatively caching failed probes as `swarm_dead` in `metadb` (now also shared with `TVWorker`), dropping dead candidates, and automatically falling back to the next live release.
+
 ## [1.1.2] - 2026-12-30
 
 ### Changed
