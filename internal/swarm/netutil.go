@@ -267,7 +267,7 @@ func numberPrefix(str string) (int, error) {
 
 // Limit creates a rate.Limiter for a given byte-per-second limit.
 func rateLimiter(bytesPerSec int) *rate.Limiter {
-	l := rate.NewLimiter(rate.Inf, 0)
+	l := rate.NewLimiter(rate.Inf, 64*1024)
 	if bytesPerSec > 0 {
 		b := bytesPerSec
 		if b < 16*1024 {

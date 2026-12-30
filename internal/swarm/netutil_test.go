@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/anacrolix/torrent"
+	"golang.org/x/time/rate"
 )
 
 func TestCompareFilePathsSortsNumbersNaturally(t *testing.T) {
@@ -254,5 +257,44 @@ func TestNormalizeTrackerURLAndFilterTiers(t *testing.T) {
 	)
 	if len(gotMerged) != 2 || !slices.Equal(gotMerged[0], []string{"udp://open.stealth.si:80/announce"}) || !slices.Equal(gotMerged[1], []string{"http://bt.t-ru.org/ann?magnet"}) {
 		t.Fatalf("mergeTrackerTiers = %v, unexpected", gotMerged)
+	}
+}
+
+func TestRateLimiterUnlimitedPositiveBurst(t *testing.T) {
+	lim := rateLimiter(0)
+	if lim.Limit() != rate.Inf {
+		t.Fatalf("rateLimiter(0).Limit() = %v, want %v", lim.Limit(), rate.Inf)
+	}
+	if lim.Burst() <= 0 {
+		t.Fatalf("rateLimiter(0).Burst() = %d, want > 0", lim.Burst())
+	}
+	if lim.Tokens() <= 0 {
+		t.Fatalf("rateLimiter(0).Tokens() = %v, want > 0", lim.Tokens())
+	}
+
+	cfg := torrent.NewDefaultClientConfig()
+	cfg.DisableTCP = true
+	cfg.DisableUTP = true
+	cfg.NoDHT = true
+	cfg.DisableTrackers = true
+	cfg.DisableWebtorrent = true
+	cfg.DisableWebseeds = true
+	cfg.DisableIPv6 = true
+	cfg.NoDefaultPortForwarding = true
+	cfg.AcceptPeerConnections = false
+	cfg.DefaultStorage = newL2Storage(1<<20, nil)
+	cfg.DownloadRateLimiter = rate.NewLimiter(rate.Inf, 0)
+
+	cl, err := torrent.NewClient(cfg)
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	defer cl.Close()
+
+	if cfg.DownloadRateLimiter.Burst() <= 0 {
+		t.Fatalf("DownloadRateLimiter.Burst() = %d, want > 0", cfg.DownloadRateLimiter.Burst())
+	}
+	if cfg.DownloadRateLimiter.Tokens() <= 0 {
+		t.Fatalf("DownloadRateLimiter.Tokens() = %v, want > 0", cfg.DownloadRateLimiter.Tokens())
 	}
 }

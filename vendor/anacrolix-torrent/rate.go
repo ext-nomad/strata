@@ -25,8 +25,14 @@ func setRateLimiterBurstIfZero(l *rate.Limiter, def int) {
 
 // Sets rate limiter burst if it's set to zero which is used to request the default by our API.
 func setDefaultDownloadRateLimiterBurstIfZero(l *rate.Limiter) {
-	setRateLimiterBurstIfZero(l, int(
-		max(
-			min(EffectiveDownloadRateLimit(l), math.MaxInt),
-			defaultMinDownloadRateLimiterBurst)))
+	limit := float64(EffectiveDownloadRateLimit(l))
+	burst := defaultMinDownloadRateLimiterBurst
+	if !math.IsInf(limit, 0) && !math.IsNaN(limit) && limit > float64(burst) {
+		if limit >= float64(math.MaxInt) {
+			burst = math.MaxInt
+		} else {
+			burst = int(limit)
+		}
+	}
+	setRateLimiterBurstIfZero(l, burst)
 }

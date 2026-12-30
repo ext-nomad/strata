@@ -105,7 +105,7 @@ Outer subsystems (`internal/catalog/*`, `internal/services`, `internal/monitor/{
 
 ## 5. Vendored `anacrolix/torrent` (`v1.66.2`) and Patch Tooling
 
-`vendor/anacrolix-torrent` is a trimmed upstream tree (`v1.66.2`, 35 reachable packages). Unused upstream packages (`fs`, `analysis`, `storage/possum`, `storage/sqlite`, `storage/disabled`, `tracker/*/server`, `util/dirwatch`, UPnP `portfwd.go`, WebTorrent/WebRTC, BoltDB backends) are excluded. Strata changes are kept in `patches/anacrolix-torrent.patch` (33 files, with Strata state and helpers isolated in `strata_*.go` files and minimal hooks in upstream files).
+`vendor/anacrolix-torrent` is a trimmed upstream tree (`v1.66.2`, 35 reachable packages). Unused upstream packages (`fs`, `analysis`, `storage/possum`, `storage/sqlite`, `storage/disabled`, `tracker/*/server`, `util/dirwatch`, UPnP `portfwd.go`, WebTorrent/WebRTC, BoltDB backends) are excluded. Strata changes are kept in `patches/anacrolix-torrent.patch` (34 files, with Strata state and helpers isolated in `strata_*.go` files and minimal hooks in upstream files).
 
 ### Custom mechanics in `patches/anacrolix-torrent.patch`
 
