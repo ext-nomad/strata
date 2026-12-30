@@ -2,6 +2,23 @@
 
 All notable changes to Strata are documented in this file.
 
+## [1.1.0] - 2026-12-30
+
+### Changed
+
+- Updated vendored `anacrolix/torrent` from `v1.63.0` to `v1.66.2` (per-torrent lock domains, `peerWire.State`, separate `Peer`/`WebSeed` types, upstream `Torrent.SetRateLimiters`, storage/bencode hardening, and tracker announce fixes).
+- Updated Go module and workspace version to `go 1.26.12` and Docker builder image to `golang:1.27-alpine`.
+- Refactored `patches/anacrolix-torrent.patch` to isolate Strata state and helpers into `strata_*.go` files and `internal/peer-wire/strata_hedge.go`, replacing custom UPnP deletions with `strata_noupnp.go` and dropping upstreamed hunks in `client-stats.go`, `doc.go`, `smartban/smartban.go`, `version/version.go`, `client-tracker-announcer.go`, and `reader.go`.
+- Switched per-torrent download rate limiting in `internal/swarm` onto upstream `Torrent.SetRateLimiters` while keeping interruptible 50 ms sleep quanta in `torrent-rate.go` and `ratelimitreader.go`.
+
+### Removed
+
+- Stripped WebTorrent/WebRTC (`webtorrent` package, `webtorrent-enabled.go`, `webrtc.go`, `wstracker.go`, and `github.com/pion/*` dependencies) from the vendored BitTorrent tree, made `webtorrent-disabled.go` unconditional, set `DisableWebtorrent = true` in `swarm.Engine`, and filtered `ws://`/`wss://` URLs out of `normalizeTrackerURL`.
+
+### Fixed
+
+- Validated cached upstream clones in `scripts/{bump-anacrolix,make-patches,verify-patch-apply}.sh` as clean Git worktrees so partially evicted `$TMPDIR` caches are automatically re-cloned.
+
 ## [1.0.3] - 2026-12-22
 
 ### Fixed
