@@ -133,7 +133,7 @@ Outer subsystems (`internal/catalog/*`, `internal/services`, `internal/monitor/{
 
 ## 6. Composition Root, HTTP Surface, and Shutdown (`cmd/strata`)
 
-`cmd/strata` wires the application across 5 files (`main.go`, `wiring.go`, `server.go`, `remover.go`, `version.go`), delegating core streaming hooks to `internal/wiring` and configuring rotating log files (`strata.log`, `*-sync.log`) via `pkg/logging.RotatingFileWriter`.
+`cmd/strata` wires the application across 6 files (`main.go`, `wiring.go`, `server.go`, `remover.go`, `container.go`, `version.go`), delegating core streaming hooks to `internal/wiring`, configuring rotating log files (`strata.log`, `*-sync.log`) via `pkg/logging.RotatingFileWriter`, and handling container modes (`--entrypoint`, `--healthcheck`, `--version`) with embedded `time/tzdata` for the distroless `FROM scratch` Docker image (no shell, `apk`, `curl`, OpenSSL, or SUID/SGID binaries).
 
 The HTTP server runs on a dedicated `http.NewServeMux()` with `ReadHeaderTimeout: 10s`:
 

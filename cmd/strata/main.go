@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"golang.org/x/sys/cpu"
 
@@ -47,12 +48,29 @@ func checkHardwareSupport() {
 }
 
 func main() {
+	var dbPath string
+	var runHealthcheck bool
+	var runEntrypoint bool
+	var showVersion bool
+	flag.StringVar(&dbPath, "path", "", "path to database and config")
+	flag.BoolVar(&runHealthcheck, "healthcheck", false, "probe local /metrics endpoint and exit")
+	flag.BoolVar(&runEntrypoint, "entrypoint", false, "run container startup checks and supervise strata")
+	flag.BoolVar(&showVersion, "version", false, "print version and exit")
+	flag.Parse()
+
+	if showVersion {
+		fmt.Println(AppVersion)
+		return
+	}
+	if runHealthcheck {
+		os.Exit(executeHealthcheck())
+	}
+	if runEntrypoint {
+		os.Exit(executeEntrypoint())
+	}
+
 	logging.InitStandardLogger("Core")
 	checkHardwareSupport()
-
-	var dbPath string
-	flag.StringVar(&dbPath, "path", "", "path to database and config")
-	flag.Parse()
 	startTime := time.Now()
 
 	if dbPath == "" {

@@ -104,7 +104,7 @@ services:
 docker compose up -d
 ```
 
-Keep `:rshared` propagation on the virtual mount bind so the host and media server containers see files mounted inside `/mnt/mkv-virtual`.
+Keep `:rshared` propagation on the virtual mount bind so the host and media server containers see files mounted inside `/mnt/mkv-virtual`. The runtime container image (`docker/Dockerfile`) is built `FROM scratch` with `strata`, `tini`, `fusermount3` (and its minimal `musl` libraries), `/etc/fuse.conf`, and `ca-certificates-bundle`, without a shell, package manager, `curl`, or OpenSSL.
 
 ### Build from source
 
@@ -138,6 +138,9 @@ Top-level sections: `log_level`, `storage`, `network`, `media_server`, `torrenti
 | Flag / Argument | Description | Default |
 | --- | --- | --- |
 | `--path` | Directory for `strata.db` state (and fallback `config.json`) | Executable directory (`/state` if empty) |
+| `--entrypoint` | Run container startup checks (volume warning, stale FUSE cleanup, config check) and supervise `strata` with exit-75 restarts | `false` |
+| `--healthcheck` | Probe `http://127.0.0.1:<metrics_port>/metrics` and exit `0` on HTTP 200 | `false` |
+| `--version` | Print the binary version and exit | `false` |
 | `<source_path> <mount_path>` | Physical stub directory and FUSE virtual mount path | `storage.physical_source_path` / `storage.fuse_mount_path` |
 
 ### Environment variables
@@ -162,7 +165,7 @@ Binary overrides (`internal/config`, `cmd/strata`, `pkg/network`, `internal/moni
 | `GOMEMLIMIT` | Go soft memory limit (auto-computed when unset: `budget * 1.5 + 256 MB`, min `640 MB`) | Auto (`1024 MB` at `512 MB` budget) |
 | `STRATA_UI_DIR` | Serve dashboard assets from a local directory instead of embedded files | `""` |
 
-Docker entrypoint (`docker/docker-entrypoint.sh`):
+Container entrypoint (`strata --entrypoint`):
 
 | Variable | Description | Default |
 | --- | --- | --- |

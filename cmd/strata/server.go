@@ -636,7 +636,7 @@ func setupGracefulShutdown(cfg shutdownConfig) {
 		if cfg.closeLogs != nil {
 			cfg.closeLogs()
 		}
-		os.Exit(75)
+		os.Exit(restartExitCode)
 	}
 	logger.Println("Shutdown complete.")
 	if cfg.closeLogs != nil {
