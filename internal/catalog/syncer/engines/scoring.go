@@ -8,8 +8,32 @@ import (
 
 	"strata/internal/catalog/library"
 	"strata/internal/catalog/providers/prowlarr"
+	"strata/internal/catalog/providers/swarmclient"
 	"strata/internal/config"
 )
+
+const (
+	scrapeInflationMinClaimed = 50
+	scrapeInflationRatio      = 10
+	scrapeHealthyFloor        = 10
+)
+
+// reconcileSeedersWithScrape adjusts claimed seeder counts using BEP 15 UDP scrape data.
+// Private-only torrents absent from public trackers (0/0/0) keep their claimed count.
+func reconcileSeedersWithScrape(claimed int, sc swarmclient.ScrapeCounts, minReq int) int {
+	if sc.Seeders > claimed {
+		return sc.Seeders
+	}
+	known := sc.Seeders > 0 || sc.Completed > 0 || sc.Leechers > 0
+	if !known {
+		return claimed
+	}
+	floor := max(minReq, scrapeHealthyFloor)
+	if claimed >= scrapeInflationMinClaimed && sc.Seeders < floor && claimed >= sc.Seeders*scrapeInflationRatio {
+		return sc.Seeders
+	}
+	return claimed
+}
 
 // ScoreBreakdownItem represents a component of the quality score.
 type ScoreBreakdownItem struct {
@@ -158,6 +182,7 @@ type movieClassifyParams struct {
 	ExcludedLang       *regexp.Regexp
 	IsTitleBlacklisted func(title string) bool
 	IsHashBlacklisted  func(hash string) bool
+	Scrape             map[string]swarmclient.ScrapeCounts
 }
 
 type movieClassifyResult struct {
@@ -207,9 +232,10 @@ func classifyMovieRelease(s prowlarr.Stream, p movieClassifyParams) movieClassif
 		return res
 	}
 
-	if seeders < p.Weights.MinSeeders {
+	sc, hasScrape := p.Scrape[strings.ToLower(s.InfoHash)]
+	if max(seeders, sc.Seeders) < p.Weights.MinSeeders {
 		res.RejectReason = "low_seeders"
-		res.RejectDetail = fmt.Sprintf("Seeders %d < minimum required %d", seeders, p.Weights.MinSeeders)
+		res.RejectDetail = fmt.Sprintf("Seeders %d < minimum required %d", max(seeders, sc.Seeders), p.Weights.MinSeeders)
 		return res
 	}
 
@@ -234,7 +260,11 @@ func classifyMovieRelease(s prowlarr.Stream, p movieClassifyParams) movieClassif
 		}
 	}
 
-	score, breakdown := scoreMovieReleaseWithBreakdown(fullText, seeders, sizeGB, is4K, p.Weights, p.PreferredLang)
+	scoreSeeders := seeders
+	if hasScrape {
+		scoreSeeders = reconcileSeedersWithScrape(seeders, sc, p.Weights.MinSeeders)
+	}
+	score, breakdown := scoreMovieReleaseWithBreakdown(fullText, scoreSeeders, sizeGB, is4K, p.Weights, p.PreferredLang)
 	if score <= 0 {
 		res.RejectReason = "zero_score"
 		res.RejectDetail = "Calculated quality score is <= 0"
@@ -242,13 +272,14 @@ func classifyMovieRelease(s prowlarr.Stream, p movieClassifyParams) movieClassif
 	}
 
 	res.Stream = &MovieStream{
-		Title:        title,
-		Hash:         strings.ToLower(s.InfoHash),
-		Is4K:         is4K,
-		QualityScore: score,
-		Seeders:      seeders,
-		SizeGB:       sizeGB,
-		DownloadURL:  s.DownloadURL,
+		Title:          title,
+		Hash:           strings.ToLower(s.InfoHash),
+		Is4K:           is4K,
+		QualityScore:   score,
+		Seeders:        seeders,
+		ScrapedSeeders: sc.Seeders,
+		SizeGB:         sizeGB,
+		DownloadURL:    s.DownloadURL,
 	}
 	res.Breakdown = breakdown
 	return res
@@ -427,6 +458,7 @@ type tvClassifyParams struct {
 	IsTitleBlacklisted func(title string) bool
 	IsHashBlacklisted  func(hash string) bool
 	IsDeadPackHash     func(hash string) bool
+	Scrape             map[string]swarmclient.ScrapeCounts
 }
 
 type tvClassifyResult struct {
@@ -471,7 +503,17 @@ func classifyTVRelease(s prowlarr.Stream, p tvClassifyParams) tvClassifyResult {
 		return res
 	}
 
-	qualityScore, breakdown := scoreTVQualityWithBreakdown(fullText, seeders, p.Weights, p.PreferredLang)
+	minReq := p.Weights.MinSeeders4K
+	if !is4K {
+		minReq = p.Weights.MinSeeders
+	}
+	sc, hasScrape := p.Scrape[strings.ToLower(s.InfoHash)]
+	scoreSeeders := seeders
+	if hasScrape {
+		scoreSeeders = reconcileSeedersWithScrape(seeders, sc, minReq)
+	}
+
+	qualityScore, breakdown := scoreTVQualityWithBreakdown(fullText, scoreSeeders, p.Weights, p.PreferredLang)
 	if qualityScore == 0 {
 		is1080p := meta.Is1080p
 		if !is4K && !is1080p {
@@ -484,13 +526,9 @@ func classifyTVRelease(s prowlarr.Stream, p tvClassifyParams) tvClassifyResult {
 		return res
 	}
 
-	minReq := p.Weights.MinSeeders4K
-	if !is4K {
-		minReq = p.Weights.MinSeeders
-	}
-	if seeders < minReq {
+	if max(seeders, sc.Seeders) < minReq {
 		res.RejectReason = "low_seeders"
-		res.RejectDetail = fmt.Sprintf("Seeders %d < minimum required %d", seeders, minReq)
+		res.RejectDetail = fmt.Sprintf("Seeders %d < minimum required %d", max(seeders, sc.Seeders), minReq)
 		return res
 	}
 
@@ -517,17 +555,18 @@ func classifyTVRelease(s prowlarr.Stream, p tvClassifyParams) tvClassifyResult {
 	}
 
 	res.Stream = &TVStream{
-		Title:         title,
-		Hash:          strings.ToLower(s.InfoHash),
-		IsFullpack:    isFullpack,
-		IsPartialPack: isPartialPack,
-		QualityScore:  qualityScore,
-		Season:        season,
-		EpisodeNum:    episodeNum,
-		Seeders:       seeders,
-		SizeGB:        s.SizeGB,
-		Priority:      qualityScore + packBonus,
-		DownloadURL:   s.DownloadURL,
+		Title:          title,
+		Hash:           strings.ToLower(s.InfoHash),
+		IsFullpack:     isFullpack,
+		IsPartialPack:  isPartialPack,
+		QualityScore:   qualityScore,
+		Season:         season,
+		EpisodeNum:     episodeNum,
+		Seeders:        seeders,
+		ScrapedSeeders: sc.Seeders,
+		SizeGB:         s.SizeGB,
+		Priority:       qualityScore + packBonus,
+		DownloadURL:    s.DownloadURL,
 	}
 	res.Breakdown = breakdown
 	res.SeasonSpan = extractTVSeasonSpan(title)

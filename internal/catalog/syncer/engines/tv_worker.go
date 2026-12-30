@@ -69,12 +69,13 @@ type TVStream struct {
 	IsFullpack    bool
 	IsPartialPack bool
 	QualityScore  int
-	Season        int
-	EpisodeNum    int
-	Seeders       int
-	SizeGB        float64
-	Priority      int
-	DownloadURL   string
+	Season         int
+	EpisodeNum     int
+	Seeders        int
+	ScrapedSeeders int
+	SizeGB         float64
+	Priority       int
+	DownloadURL    string
 }
 
 // seasonSearch tracks indexer search results for a given season.
@@ -115,6 +116,7 @@ type TVWorker struct {
 	processedThisRun map[string]bool
 	deadEpisodeKeys  map[string]bool
 	deadPackHashes   map[string]bool
+	negativeCache    map[string]CacheEntry
 
 	blacklist BlacklistData
 
@@ -151,6 +153,7 @@ func NewTVWorker(cfg TVWorkerConfig) *TVWorker {
 		processedThisRun: make(map[string]bool),
 		deadEpisodeKeys:  make(map[string]bool),
 		deadPackHashes:   make(map[string]bool),
+		negativeCache:    make(map[string]CacheEntry),
 		knownTitles:      make(map[int][]string),
 		invalidatePath:   cfg.InvalidatePath,
 		reITA:            CompileLanguageRegex(cfg.Language.PreferredTerms, cfg.Language.PreferredFlags),
@@ -165,8 +168,55 @@ func NewTVWorker(cfg TVWorkerConfig) *TVWorker {
 		w.registry = w.loadRegistry()
 	}
 	w.blacklist = w.loadBlacklist()
+	w.refreshNegativeCache()
 
 	return w
+}
+
+func (w *TVWorker) refreshNegativeCache() {
+	db := w.getDB()
+	if db == nil {
+		return
+	}
+	neg, err := db.LoadNegatives()
+	if err != nil {
+		w.logger.Printf("WARNING: could not reload negative cache from DB: %v", err)
+		return
+	}
+	fresh := make(map[string]CacheEntry, len(neg))
+	for hash, entry := range neg {
+		ts, err := time.Parse(time.RFC3339, entry.Timestamp)
+		if err != nil {
+			continue
+		}
+		fresh[strings.ToLower(hash)] = CacheEntry{Reason: entry.Reason, TS: ts.Unix()}
+	}
+	w.negativeCache = fresh
+}
+
+func (w *TVWorker) isNegativeCached(hash string, ttl time.Duration) bool {
+	key := strings.ToLower(hash)
+	entry, ok := w.negativeCache[key]
+	if !ok {
+		return false
+	}
+	if time.Since(time.Unix(entry.TS, 0)) > ttl {
+		delete(w.negativeCache, key)
+		return false
+	}
+	return true
+}
+
+func (w *TVWorker) setNegativeCache(hash, reason string) {
+	key := strings.ToLower(hash)
+	now := time.Now()
+	if w.negativeCache == nil {
+		w.negativeCache = make(map[string]CacheEntry)
+	}
+	w.negativeCache[key] = CacheEntry{Reason: reason, TS: now.Unix()}
+	if db := w.getDB(); db != nil {
+		_ = db.UpsertNegative(key, reason, now)
+	}
 }
 
 // Close closes the rotating log file owned by this worker, if any.
@@ -333,6 +383,7 @@ func isShowRecent(details *tmdb.TVDetail) bool {
 
 // ProcessCollection processes a list of TV shows and returns aggregated statistics.
 func (w *TVWorker) ProcessCollection(ctx context.Context, shows []TVShowItem) (TVProcessStats, error) {
+	w.refreshNegativeCache()
 
 	var totalStats TVProcessStats
 	w.processedThisRun = make(map[string]bool)
@@ -363,6 +414,7 @@ func (w *TVWorker) ProcessCollection(ctx context.Context, shows []TVShowItem) (T
 // replaces the default window of the last two: the reaper needs the seasons a dead
 // release covers. The returned map says which of them were conclusively searched.
 func (w *TVWorker) ProcessShow(ctx context.Context, show TVShowItem, seasons ...int) (TVProcessStats, map[int]seasonSearch, error) {
+	w.refreshNegativeCache()
 	var stats TVProcessStats
 	showName := show.Title
 	if showName == "" {
@@ -472,7 +524,13 @@ func (w *TVWorker) ProcessShow(ctx context.Context, show TVShowItem, seasons ...
 	}
 
 	sort.SliceStable(streams, func(i, j int) bool {
-		return streams[i].Priority > streams[j].Priority
+		if streams[i].Priority != streams[j].Priority {
+			return streams[i].Priority > streams[j].Priority
+		}
+		if streams[i].ScrapedSeeders != streams[j].ScrapedSeeders {
+			return streams[i].ScrapedSeeders > streams[j].ScrapedSeeders
+		}
+		return streams[i].Seeders > streams[j].Seeders
 	})
 
 	created := 0
@@ -749,12 +807,35 @@ func (w *TVWorker) getStreams(ctx context.Context, imdbID string, tmdbID int, sh
 		w.logger.Printf("    Torrentio fallback for S%v: %d streams from %d eps in %v", airedMissing, tioStreamsCount, epsFetched, time.Since(tt).Round(time.Millisecond))
 	}
 
-	return w.classifyAndFilter(allStreams, startSeason, endSeason, airedSeasonEps), seasonComplete
+	classified := w.classifyAndFilter(allStreams, startSeason, endSeason, airedSeasonEps)
+	if len(classified) > 0 {
+		seen := make(map[string]struct{}, len(classified))
+		hashes := make([]string, 0, len(classified))
+		for _, c := range classified {
+			h := strings.ToLower(c.Hash)
+			if h == "" {
+				continue
+			}
+			if _, dup := seen[h]; dup {
+				continue
+			}
+			seen[h] = struct{}{}
+			hashes = append(hashes, h)
+		}
+		if scrape := w.scrapeCandidateHashes(ctx, hashes, w.logger); scrape != nil {
+			classified = w.classifyAndFilterWithScrape(allStreams, startSeason, endSeason, airedSeasonEps, scrape)
+		}
+	}
+	return classified, seasonComplete
 }
 
 // classifyAndFilter runs classifyStream on each raw stream and keeps only those matching the
 // target season range and TMDB's canonical episode count.
 func (w *TVWorker) classifyStreamDetailed(s prowlarr.Stream) tvClassifyResult {
+	return w.classifyStreamWithScrape(s, nil)
+}
+
+func (w *TVWorker) classifyStreamWithScrape(s prowlarr.Stream, scrape map[string]swarmclient.ScrapeCounts) tvClassifyResult {
 	var pref, excl *regexp.Regexp
 	var isTitleBlacklisted func(string) bool
 	var isHashBlacklisted func(string) bool
@@ -775,14 +856,19 @@ func (w *TVWorker) classifyStreamDetailed(s prowlarr.Stream) tvClassifyResult {
 		IsTitleBlacklisted: isTitleBlacklisted,
 		IsHashBlacklisted:  isHashBlacklisted,
 		IsDeadPackHash:     isDeadPackHash,
+		Scrape:             scrape,
 	}
 	return classifyTVRelease(s, params)
 }
 
 func (w *TVWorker) classifyAndFilter(streams []prowlarr.Stream, startSeason, endSeason int, tmdbSeasonEps map[int]int) []TVStream {
+	return w.classifyAndFilterWithScrape(streams, startSeason, endSeason, tmdbSeasonEps, nil)
+}
+
+func (w *TVWorker) classifyAndFilterWithScrape(streams []prowlarr.Stream, startSeason, endSeason int, tmdbSeasonEps map[int]int, scrape map[string]swarmclient.ScrapeCounts) []TVStream {
 	var classified []TVStream
 	for _, s := range streams {
-		res := w.classifyStreamDetailed(s)
+		res := w.classifyStreamWithScrape(s, scrape)
 		if res.Stream == nil {
 			continue
 		}
@@ -812,6 +898,9 @@ func (w *TVWorker) processFullpack(ctx context.Context, showName, showIMDB strin
 		w.logger.Printf("Swarm client not configured, skipping fullpack")
 		return 0, 0, 0
 	}
+	if w.isNegativeCached(stream.Hash, noMKVCacheTTL) {
+		return 0, 0, 0
+	}
 	res, err := w.resolveTorrent(ctx, stream.Hash, stream.Title, stream.DownloadURL, 90, w.logger)
 	if err != nil {
 		if errors.Is(err, errTorrentClientMissing) {
@@ -835,6 +924,37 @@ func (w *TVWorker) processFullpack(ctx context.Context, showName, showIMDB strin
 	if !w.contentsBelongToShow(videoFiles, knownTitles, showName, stream.Title) {
 		_, _ = w.dropTorrent(ctx, res.Hash)
 		return 0, 0, 0
+	}
+
+	var probeFile *library.FileStat
+	for i := range videoFiles {
+		vf := videoFiles[i]
+		season, episode := library.ParseSeasonEpisode(filepath.Base(vf.Path))
+		if season == 0 && episode == 0 {
+			continue
+		}
+		key := library.EpisodeKey(showName, season, episode)
+		if w.processedThisRun[key] {
+			continue
+		}
+		if existing, ok := w.registry[key]; ok && !w.isDeadEpisode(key) {
+			if float64(stream.QualityScore) <= float64(existing.QualityScore)*tvUpgradeThreshold {
+				continue
+			}
+		}
+		probeFile = &videoFiles[i]
+		break
+	}
+	if probeFile != nil {
+		if err := w.probeTorrentLiveness(ctx, res.Hash, probeFile.ID, stream.Title, w.logger); err != nil {
+			w.setNegativeCache(res.Hash, "swarm_dead")
+			if w.deadPackHashes == nil {
+				w.deadPackHashes = make(map[string]bool)
+			}
+			w.deadPackHashes[strings.ToLower(res.Hash)] = true
+			_, _ = w.dropTorrent(ctx, res.Hash)
+			return 0, 0, 0
+		}
 	}
 
 	created := 0
@@ -910,6 +1030,9 @@ func (w *TVWorker) processSingle(ctx context.Context, showName, showIMDB string,
 	if w.processedThisRun[key] {
 		return 0, 0, 0
 	}
+	if w.isNegativeCached(stream.Hash, noMKVCacheTTL) {
+		return 0, 0, 0
+	}
 
 	if existing, ok := w.registry[key]; ok && !w.isDeadEpisode(key) {
 		if float64(stream.QualityScore) <= float64(existing.QualityScore)*tvUpgradeThreshold {
@@ -940,6 +1063,12 @@ func (w *TVWorker) processSingle(ctx context.Context, showName, showIMDB string,
 	}
 
 	if !w.contentsBelongToShow([]library.FileStat{*bestFile}, knownTitles, showName, title) {
+		_, _ = w.dropTorrent(ctx, res.Hash)
+		return 0, 0, 0
+	}
+
+	if err := w.probeTorrentLiveness(ctx, res.Hash, bestFile.ID, title, w.logger); err != nil {
+		w.setNegativeCache(res.Hash, "swarm_dead")
 		_, _ = w.dropTorrent(ctx, res.Hash)
 		return 0, 0, 0
 	}

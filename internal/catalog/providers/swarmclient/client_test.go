@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/bencode"
@@ -323,4 +324,63 @@ func TestClient_WithBackend(t *testing.T) {
 			t.Error("expected backend Drop to be called")
 		}
 	})
+}
+
+type mockOptionalCapabilitiesBackend struct {
+	mockBackend
+	probeFn  func(ctx context.Context, hash string, fileID int, probeBytes int, timeout time.Duration) (LivenessProbeResult, error)
+	scrapeFn func(ctx context.Context, hashes []string) (map[string]ScrapeCounts, int)
+}
+
+func (m *mockOptionalCapabilitiesBackend) ProbeLiveness(ctx context.Context, hash string, fileID int, probeBytes int, timeout time.Duration) (LivenessProbeResult, error) {
+	return m.probeFn(ctx, hash, fileID, probeBytes, timeout)
+}
+
+func (m *mockOptionalCapabilitiesBackend) ScrapeUDP(ctx context.Context, hashes []string) (map[string]ScrapeCounts, int) {
+	return m.scrapeFn(ctx, hashes)
+}
+
+func TestClient_OptionalProbeAndScrape(t *testing.T) {
+	ctx := context.Background()
+
+	// Nil backend skips probe and returns empty scrape.
+	nilClient := NewClient()
+	res, err := nilClient.ProbeLiveness(ctx, "hash", 1, DefaultProbeBytes, DefaultProbeTimeout)
+	if err != nil || !res.Skipped {
+		t.Fatalf("nil client ProbeLiveness = (%+v, %v), want Skipped=true, err=nil", res, err)
+	}
+	if counts, resp := nilClient.ScrapeUDP(ctx, []string{"hash"}); counts != nil || resp != 0 {
+		t.Fatalf("nil client ScrapeUDP = (%v, %d), want (nil, 0)", counts, resp)
+	}
+
+	// Backend without optional interfaces also skips cleanly.
+	basicClient := NewClient(&mockBackend{})
+	res, err = basicClient.ProbeLiveness(ctx, "hash", 1, DefaultProbeBytes, DefaultProbeTimeout)
+	if err != nil || !res.Skipped {
+		t.Fatalf("basic client ProbeLiveness = (%+v, %v), want Skipped=true, err=nil", res, err)
+	}
+	if counts, resp := basicClient.ScrapeUDP(ctx, []string{"hash"}); counts != nil || resp != 0 {
+		t.Fatalf("basic client ScrapeUDP = (%v, %d), want (nil, 0)", counts, resp)
+	}
+
+	// Backend implementing both optional interfaces delegates properly.
+	var probeCalled, scrapeCalled atomic.Bool
+	capClient := NewClient(&mockOptionalCapabilitiesBackend{
+		probeFn: func(ctx context.Context, hash string, fileID int, probeBytes int, timeout time.Duration) (LivenessProbeResult, error) {
+			probeCalled.Store(true)
+			return LivenessProbeResult{BytesRead: probeBytes, ActivePeers: 2, ConnectedSeeders: 1}, nil
+		},
+		scrapeFn: func(ctx context.Context, hashes []string) (map[string]ScrapeCounts, int) {
+			scrapeCalled.Store(true)
+			return map[string]ScrapeCounts{hashes[0]: {Seeders: 29, Completed: 17, Leechers: 7}}, 2
+		},
+	})
+	res, err = capClient.ProbeLiveness(ctx, "abc", 1, 65536, 5*time.Second)
+	if err != nil || res.Skipped || !probeCalled.Load() || res.BytesRead != 65536 || res.ActivePeers != 2 {
+		t.Fatalf("cap client ProbeLiveness = (%+v, %v), called=%v", res, err, probeCalled.Load())
+	}
+	counts, resp := capClient.ScrapeUDP(ctx, []string{"abc"})
+	if !scrapeCalled.Load() || resp != 2 || counts["abc"].Seeders != 29 {
+		t.Fatalf("cap client ScrapeUDP = (%v, %d), called=%v", counts, resp, scrapeCalled.Load())
+	}
 }

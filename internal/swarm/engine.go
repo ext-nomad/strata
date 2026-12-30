@@ -192,6 +192,10 @@ type Engine struct {
 	stunConnMu sync.Mutex
 	stunConn   *stunPacketConn
 	natMapper  *natMapper
+
+	scrapeMu       sync.Mutex
+	scrapeCache    map[string]scrapeCacheEntry
+	scrapeTrackers []string
 }
 
 func (e *Engine) log() *logging.Logger {

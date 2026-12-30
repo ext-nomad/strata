@@ -137,13 +137,14 @@ const (
 
 // MovieStream holds classified release information from indexers.
 type MovieStream struct {
-	Title        string
-	Hash         string
-	Is4K         bool
-	QualityScore int
-	Seeders      int
-	SizeGB       float64
-	DownloadURL  string // Indexer link for the release's .torrent
+	Title          string
+	Hash           string
+	Is4K           bool
+	QualityScore   int
+	Seeders        int
+	ScrapedSeeders int
+	SizeGB         float64
+	DownloadURL    string // Indexer link for the release's .torrent
 }
 
 // streamSearch tracks what an indexer search established.
@@ -440,6 +441,12 @@ func (w *MovieWorker) evaluateTitle(ctx context.Context, imdbID, title, releaseD
 		})
 		bestFile := videoFiles[0]
 
+		if err := w.probeTorrentLiveness(ctx, res.Hash, bestFile.ID, title, w.logger); err != nil {
+			w.SetNegativeCache(res.Hash, CacheEntry{Reason: "swarm_dead", TS: time.Now().Unix()})
+			_, _ = w.dropTorrent(ctx, res.Hash)
+			continue
+		}
+
 		filename := w.buildMovieFilename(title, releaseDate, c)
 		mkvPath := filepath.Join(w.moviesDir, filename)
 		streamURL := buildStreamURL(res.BaseURL, res.Hash, bestFile.ID)
@@ -573,26 +580,45 @@ func (w *MovieWorker) getMovieStreams(ctx context.Context, imdbID, title string,
 	}
 
 	streams = dedupStreamsByHash(streams)
-	return w.filterMovieStreams(streams), streamSearch{
+	passed := w.filterMovieStreamsWithScrape(streams, nil)
+	if len(passed) > 0 {
+		seen := make(map[string]struct{}, len(passed))
+		hashes := make([]string, 0, len(passed))
+		for _, c := range passed {
+			h := strings.ToLower(c.Hash)
+			if h == "" {
+				continue
+			}
+			if _, dup := seen[h]; dup {
+				continue
+			}
+			seen[h] = struct{}{}
+			hashes = append(hashes, h)
+		}
+		if scrape := w.scrapeCandidateHashes(ctx, hashes, w.logger); scrape != nil {
+			passed = w.filterMovieStreamsWithScrape(streams, scrape)
+		}
+	}
+	return passed, streamSearch{
 		HadRaw:   len(streams) > 0,
 		Complete: prowlarrComplete && torrentioOK,
 	}, nil
 }
 
-func (w *MovieWorker) filterMovieStreams(streams []prowlarr.Stream) []MovieStream {
+func (w *MovieWorker) filterMovieStreamsWithScrape(streams []prowlarr.Stream, scrape map[string]swarmclient.ScrapeCounts) []MovieStream {
 	rejectCounts := map[string]int{}
 	var passed []MovieStream
 	n4K := 0
 	for _, s := range streams {
-		c, reason := w.classifyMovieStream(s)
-		if c == nil {
-			rejectCounts[reason]++
+		res := w.classifyMovieStreamDetailedWithScrape(s, scrape)
+		if res.Stream == nil {
+			rejectCounts[res.RejectReason]++
 			continue
 		}
-		if c.Is4K {
+		if res.Stream.Is4K {
 			n4K++
 		}
-		passed = append(passed, *c)
+		passed = append(passed, *res.Stream)
 	}
 
 	if len(streams) > 0 {
@@ -604,12 +630,22 @@ func (w *MovieWorker) filterMovieStreams(streams []prowlarr.Stream) []MovieStrea
 		if passed[i].QualityScore != passed[j].QualityScore {
 			return passed[i].QualityScore > passed[j].QualityScore
 		}
-		return passed[i].Is4K && !passed[j].Is4K
+		if passed[i].Is4K != passed[j].Is4K {
+			return passed[i].Is4K && !passed[j].Is4K
+		}
+		if passed[i].ScrapedSeeders != passed[j].ScrapedSeeders {
+			return passed[i].ScrapedSeeders > passed[j].ScrapedSeeders
+		}
+		return passed[i].Seeders > passed[j].Seeders
 	})
 	return passed
 }
 
 func (w *MovieWorker) classifyMovieStreamDetailed(s prowlarr.Stream) movieClassifyResult {
+	return w.classifyMovieStreamDetailedWithScrape(s, nil)
+}
+
+func (w *MovieWorker) classifyMovieStreamDetailedWithScrape(s prowlarr.Stream, scrape map[string]swarmclient.ScrapeCounts) movieClassifyResult {
 	var pref, excl *regexp.Regexp
 	var isTitleBlacklisted func(string) bool
 	var isHashBlacklisted func(string) bool
@@ -627,6 +663,7 @@ func (w *MovieWorker) classifyMovieStreamDetailed(s prowlarr.Stream) movieClassi
 		ExcludedLang:       excl,
 		IsTitleBlacklisted: isTitleBlacklisted,
 		IsHashBlacklisted:  isHashBlacklisted,
+		Scrape:             scrape,
 	}
 	return classifyMovieRelease(s, params)
 }

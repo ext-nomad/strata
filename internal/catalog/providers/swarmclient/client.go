@@ -26,12 +26,41 @@ type Backend interface {
 	ListActive(ctx context.Context) ([]*swarm.Torrent, error)
 }
 
+const (
+	// DefaultProbeTimeout bounds a single swarm liveness probe read.
+	DefaultProbeTimeout = swarm.DefaultProbeTimeout
+	// DefaultProbeBytes is the default byte prefix read during a liveness probe.
+	DefaultProbeBytes = swarm.DefaultProbeBytes
+)
+
+// ScrapeCounts holds BEP 15 UDP tracker scrape counts for one infohash.
+type ScrapeCounts = swarm.ScrapeCounts
+
+// LivenessProbeResult reports the outcome of a swarm liveness probe.
+type LivenessProbeResult struct {
+	BytesRead        int
+	Duration         time.Duration
+	ActivePeers      int
+	ConnectedSeeders int
+	Skipped          bool
+}
+
 // StatsProvider is an optional interface a Backend can implement to provide direct TorrentStats and ActiveTorrentStat.
 // This allows test fakes to stub statistics without requiring live *swarm.Torrent pointers.
 type StatsProvider interface {
 	GetTorrentInfo(ctx context.Context, hash string, maxWait int) (*library.TorrentStats, error)
 	ListTorrentStats(ctx context.Context) ([]library.TorrentStats, error)
 	ListActiveTorrentStats(ctx context.Context) ([]ActiveTorrentStat, error)
+}
+
+// LivenessProber is an optional interface a Backend can implement to verify live swarm payload delivery.
+type LivenessProber interface {
+	ProbeLiveness(ctx context.Context, hash string, fileID int, probeBytes int, timeout time.Duration) (LivenessProbeResult, error)
+}
+
+// UDPScraper is an optional interface a Backend can implement to perform batched BEP 15 UDP scrapes.
+type UDPScraper interface {
+	ScrapeUDP(ctx context.Context, hashes []string) (map[string]ScrapeCounts, int)
 }
 
 // Client handles direct in-process operations with the embedded swarm engine via Backend.
@@ -259,4 +288,32 @@ func (c *Client) GetActiveTorrents(ctx context.Context) ([]ActiveTorrentStat, er
 		})
 	}
 	return out, nil
+}
+
+// ProbeLiveness verifies live payload delivery for a loaded torrent.
+// When no backend is configured or the backend does not implement LivenessProber,
+// it returns Skipped: true with a nil error.
+func (c *Client) ProbeLiveness(ctx context.Context, hash string, fileID int, probeBytes int, timeout time.Duration) (LivenessProbeResult, error) {
+	if c == nil || c.backend == nil {
+		return LivenessProbeResult{Skipped: true}, nil
+	}
+	lp, ok := c.backend.(LivenessProber)
+	if !ok {
+		return LivenessProbeResult{Skipped: true}, nil
+	}
+	return lp.ProbeLiveness(ctx, hash, fileID, probeBytes, timeout)
+}
+
+// ScrapeUDP runs a batched BEP 15 UDP tracker scrape across candidate infohashes.
+// When no backend is configured or the backend does not implement UDPScraper,
+// it returns nil, 0.
+func (c *Client) ScrapeUDP(ctx context.Context, hashes []string) (map[string]ScrapeCounts, int) {
+	if c == nil || c.backend == nil {
+		return nil, 0
+	}
+	us, ok := c.backend.(UDPScraper)
+	if !ok {
+		return nil, 0
+	}
+	return us.ScrapeUDP(ctx, hashes)
 }

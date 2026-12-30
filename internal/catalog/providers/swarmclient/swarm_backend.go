@@ -4,13 +4,18 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/anacrolix/torrent"
 
 	"strata/internal/swarm"
 )
 
-var _ Backend = (*EngineBackend)(nil)
+var (
+	_ Backend        = (*EngineBackend)(nil)
+	_ LivenessProber = (*EngineBackend)(nil)
+	_ UDPScraper     = (*EngineBackend)(nil)
+)
 
 // EngineBackend provides a clean bridge between swarm.Engine and catalog swarmclient operations.
 type EngineBackend struct {
@@ -104,4 +109,26 @@ func (a *EngineBackend) ListActive(ctx context.Context) ([]*swarm.Torrent, error
 		return nil, fmt.Errorf("swarm engine not available")
 	}
 	return a.engine.ListActiveTorrents(), nil
+}
+
+// ProbeLiveness delegates live swarm payload probing to the underlying Engine.
+func (a *EngineBackend) ProbeLiveness(ctx context.Context, hash string, fileID int, probeBytes int, timeout time.Duration) (LivenessProbeResult, error) {
+	if a == nil || a.engine == nil {
+		return LivenessProbeResult{}, fmt.Errorf("swarm engine not available")
+	}
+	res, err := a.engine.ProbeLiveness(ctx, hash, fileID, probeBytes, timeout)
+	return LivenessProbeResult{
+		BytesRead:        res.BytesRead,
+		Duration:         res.Duration,
+		ActivePeers:      res.ActivePeers,
+		ConnectedSeeders: res.ConnectedSeeders,
+	}, err
+}
+
+// ScrapeUDP delegates batched BEP 15 UDP tracker scraping to the underlying Engine.
+func (a *EngineBackend) ScrapeUDP(ctx context.Context, hashes []string) (map[string]ScrapeCounts, int) {
+	if a == nil || a.engine == nil {
+		return nil, 0
+	}
+	return a.engine.ScrapeUDP(ctx, hashes)
 }

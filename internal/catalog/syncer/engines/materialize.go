@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"strata/internal/catalog/library"
 	"strata/internal/catalog/providers/prowlarr"
@@ -16,7 +17,24 @@ var (
 	errTorrentClientMissing = errors.New("swarm client not configured")
 	errTorrentAddFailed     = errors.New("torrent add failed")
 	errMetadataTimeout      = errors.New("metadata timeout")
+	errLivenessProbeFailed  = errors.New("swarm liveness probe failed")
 )
+
+var (
+	livenessProbeTimeout = swarmclient.DefaultProbeTimeout
+	livenessProbeBytes   = swarmclient.DefaultProbeBytes
+)
+
+func truncateLogTitle(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
+}
 
 type resolvedTorrent struct {
 	Hash    string
@@ -101,6 +119,48 @@ func (c *clientSource) dropTorrent(ctx context.Context, hash string) (bool, erro
 		return false, err
 	}
 	return true, nil
+}
+
+func (c *clientSource) probeTorrentLiveness(ctx context.Context, hash string, fileID int, title string, logger *log.Logger) error {
+	sc := c.getSwarmClient()
+	if sc == nil {
+		return nil
+	}
+	res, err := sc.ProbeLiveness(ctx, hash, fileID, livenessProbeBytes, livenessProbeTimeout)
+	if res.Skipped {
+		return nil
+	}
+	h8 := hash[:min(8, len(hash))]
+	shortTitle := truncateLogTitle(title, 60)
+	if err != nil {
+		if logger != nil {
+			logger.Printf("[SLP] failed for %s (%s file=%d): %v after %v (peers=%d seeds=%d)",
+				shortTitle, h8, fileID, err, res.Duration.Round(time.Millisecond), res.ActivePeers, res.ConnectedSeeders)
+		}
+		return fmt.Errorf("%w: %v", errLivenessProbeFailed, err)
+	}
+	if logger != nil {
+		logger.Printf("[SLP] ok for %s (%s file=%d): %dKB in %v (peers=%d seeds=%d)",
+			shortTitle, h8, fileID, res.BytesRead/1024, res.Duration.Round(time.Millisecond), res.ActivePeers, res.ConnectedSeeders)
+	}
+	return nil
+}
+
+func (c *clientSource) scrapeCandidateHashes(ctx context.Context, hashes []string, logger *log.Logger) map[string]swarmclient.ScrapeCounts {
+	sc := c.getSwarmClient()
+	if sc == nil || len(hashes) == 0 {
+		return nil
+	}
+	t0 := time.Now()
+	counts, responded := sc.ScrapeUDP(ctx, hashes)
+	if responded == 0 {
+		return nil
+	}
+	if logger != nil {
+		logger.Printf("[Scrape] checked %d hash(es) across %d UDP tracker(s) in %v",
+			len(hashes), responded, time.Since(t0).Round(time.Millisecond))
+	}
+	return counts
 }
 
 // writeStubAndInvalidate writes the stub MKV file and invalidates its FUSE cache path on success.
