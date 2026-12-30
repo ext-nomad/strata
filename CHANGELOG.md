@@ -2,6 +2,13 @@
 
 All notable changes to Strata are documented in this file.
 
+## [1.1.1] - 2026-12-30
+
+### Fixed
+
+- Prevented `int(float64(math.MaxInt))` overflow in vendored `setDefaultDownloadRateLimiterBurstIfZero` (`vendor/anacrolix-torrent/rate.go`) when `DownloadRateLimiter` has `rate.Inf` with burst `0`, which produced a negative burst (`math.MinInt64`) on `amd64` and blocked `Torrent.openNewConns` from dialing peers.
+- Initialized unlimited download and upload limiters in `internal/swarm.rateLimiter` with a positive `64 KiB` burst instead of `0`.
+
 ## [1.1.0] - 2026-12-30
 
 ### Changed
